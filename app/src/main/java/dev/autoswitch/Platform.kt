@@ -75,6 +75,30 @@ object WifiHelper {
         .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         .build()
 
+    fun wifiEnabled(ctx: Context): Boolean =
+        runCatching { ctx.applicationContext.getSystemService(WifiManager::class.java).isWifiEnabled }.getOrDefault(true)
+
+    /** Pulls the connected network names out of `cmd wifi status` (or `dumpsys wifi`) output. */
+    fun parseShellStatus(text: String): List<String> {
+        val connected = Regex("""(?m)^Wifi is connected to "(.*)"\s*$""").findAll(text).map { it.groupValues[1] }.toList()
+        if (connected.isNotEmpty()) return connected.distinct()
+        return Regex("""mWifiInfo SSID: "(.*?)", BSSID""").findAll(text).map { it.groupValues[1] }.toList().distinct()
+    }
+
+    /**
+     * Reads the connected Wi-Fi names through Shizuku. Unlike the app APIs this works
+     * with Location switched off, so AutoSwitch can still recognise your network.
+     */
+    suspend fun shellSsids(): List<String>? {
+        if (Shell.status() != ShizukuStatus.READY) return null
+        val r = Shell.exec("cmd", "wifi", "status")
+        var names = parseShellStatus(r.out)
+        if (names.isEmpty() && !r.out.contains("Wifi is", ignoreCase = true)) {
+            names = parseShellStatus(Shell.exec("sh", "-c", "dumpsys wifi | grep -m 3 'mWifiInfo SSID'").out)
+        }
+        return names.mapNotNull { clean(it) }
+    }
+
     @Suppress("DEPRECATION")
     fun legacySsid(ctx: Context): String? =
         runCatching { clean(ctx.applicationContext.getSystemService(WifiManager::class.java).connectionInfo?.ssid) }
@@ -109,11 +133,15 @@ object WifiHelper {
         } finally {
             runCatching { cm.unregisterNetworkCallback(cb) }
         }
-        val legacy = legacySsid(ctx)
         val list = synchronized(found) { found.values.toMutableList() }
-        if (legacy != null && legacy !in list) {
+        val extra = ArrayList<String>()
+        legacySsid(ctx)?.let { extra += it }
+        if (list.any { it == null }) shellSsids()?.let { extra += it }
+        // Fill unnamed networks with names found the other ways.
+        for (name in extra.distinct()) {
+            if (name in list) continue
             val i = list.indexOf(null)
-            if (i >= 0) list[i] = legacy else if (list.isEmpty()) list += legacy
+            if (i >= 0) list[i] = name else if (list.isEmpty()) list += name
         }
         return WifiSnapshot(list)
     }
@@ -128,27 +156,10 @@ object WifiHelper {
     }.getOrDefault(emptyList())
 }
 
-/** Asks Android to wake [WifiReceiver] whenever a Wi-Fi network connects. Nothing runs in between. */
-object WifiWake {
-    private fun intent(ctx: Context) = PendingIntent.getBroadcast(
-        ctx, 1, Intent(ctx, WifiReceiver::class.java),
-        PendingIntent.FLAG_UPDATE_CURRENT or
-            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0),
-    )
-
-    fun register(ctx: Context) {
-        runCatching {
-            ctx.getSystemService(ConnectivityManager::class.java)
-                .registerNetworkCallback(WifiHelper.wifiRequest(), intent(ctx))
-        }.onFailure { Store.log("Couldn't listen for Wi-Fi", it.message ?: "", ok = false) }
-    }
-
-    fun unregister(ctx: Context) {
-        runCatching { ctx.getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(intent(ctx)) }
-    }
-}
-
-/** Geofence around your place, handled by Google Play services' low-power location. */
+/**
+ * Geofence around your place, handled by Google Play services' low-power location.
+ * Only registered while you're home with Wi-Fi switched off.
+ */
 object Geo {
     private const val FENCE_ID = "place"
 
@@ -173,7 +184,8 @@ object Geo {
             .setNotificationResponsiveness(300_000)
             .build()
         val req = GeofencingRequest.Builder()
-            .setInitialTrigger(0)
+            // If you're already outside when Wi-Fi goes off, count that as leaving straight away.
+            .setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_EXIT)
             .addGeofence(fence)
             .build()
         return runCatching {

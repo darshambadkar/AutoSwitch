@@ -37,27 +37,7 @@ private fun BroadcastReceiver.work(block: suspend () -> Unit) {
     }
 }
 
-/** Android sends this when any Wi-Fi network connects, even if AutoSwitch isn't running. */
-class WifiReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        val ctx = context.applicationContext
-        val s = Store.settings.value
-        if (!s.enabled || s.ssids.isEmpty() || Store.sleepActive.value) return
-        work {
-            val snap = WifiHelper.snapshot(ctx)
-            val trusted = snap.known.firstOrNull { s.isTrusted(it) }
-            when {
-                trusted != null -> Engine.onReturn(ctx, trusted)
-                snap.hasUnknown && !Perms.locationOn(ctx) ->
-                    Store.log("Connected to Wi-Fi, but couldn't read its name", "Turn Location on so AutoSwitch can tell which network it is.", ok = false)
-                snap.hasUnknown && !Perms.backgroundLocation(ctx) ->
-                    Store.log("Connected to Wi-Fi, but couldn't read its name", "Allow location \"All the time\" for AutoSwitch.", ok = false)
-            }
-        }
-    }
-}
-
-/** Google Play services sends this when you leave your place. */
+/** Google Play services sends this when you leave your place (only watched while Wi-Fi is off at home). */
 class GeofenceReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val ctx = context.applicationContext
@@ -80,6 +60,8 @@ class GeofenceReceiver : BroadcastReceiver() {
             } else {
                 Engine.onLeave(ctx, "Left your place")
             }
+            // Make sure the watcher is running to notice you coming back.
+            if (Store.settings.value.needsWatcher) Engine.startWatcher(ctx)
         }
     }
 }

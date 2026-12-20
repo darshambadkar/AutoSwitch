@@ -16,7 +16,7 @@ import org.junit.Test
 class ScreenTest {
     @get:Rule
     val paparazzi = Paparazzi(
-        deviceConfig = DeviceConfig.PIXEL_6.copy(screenHeight = 7400, softButtons = false),
+        deviceConfig = DeviceConfig.PIXEL_6.copy(screenHeight = 10400, softButtons = false),
         maxPercentDifference = 1.0,
         useDeviceResolution = true,
     )
@@ -53,6 +53,8 @@ class ScreenTest {
                 ssids = listOf("Home WiFi", "Home WiFi 5G"),
                 locationEnabled = true,
                 lat = 19.07609, lng = 72.87766, radiusM = 250,
+                sleepEnabled = true,
+                sleepActions = mapOf(Toggle.WIFI to Mode.OFF, Toggle.MOBILE_DATA to Mode.OFF, Toggle.BATTERY_SAVER to Mode.ON),
             ),
             StateInfo(Presence.HOME, now - 3_600_000, "Home WiFi"),
             listOf(

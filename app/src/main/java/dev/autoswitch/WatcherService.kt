@@ -1,11 +1,15 @@
 package dev.autoswitch
 
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -14,6 +18,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,9 +28,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Runs only while you are on one of your Wi-Fi networks. It registers a network callback and then
- * sits idle: no polling, no timers, no location. When the last of your networks drops it waits the
- * chosen delay, double-checks, runs the "leave" switches and stops itself.
+ * Runs while AutoSwitch is on, except during sleep time. It registers a network callback and a
+ * Wi-Fi on/off listener, then sits idle: no polling and no timers, so it uses no CPU until
+ * Wi-Fi connects, disconnects or is switched off.
+ *
+ * - Your Wi-Fi drops while Wi-Fi is still on: wait the chosen delay, check again, then "leave".
+ * - Wi-Fi is switched off at home: that is not leaving. Your place (geofence) takes over instead.
+ * - One of your networks connects: "back home".
  */
 class WatcherService : Service() {
 
@@ -40,13 +49,28 @@ class WatcherService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    /** Connected Wi-Fi networks and their names (null when Android hides the name). */
     private val networks = LinkedHashMap<Network, String?>()
+
+    /** Names read through Shizuku, for networks Android wouldn't name (e.g. Location off). */
+    private var shellNames: List<String>? = null
+    private var shellJob: Job? = null
+
     private var callback: ConnectivityManager.NetworkCallback? = null
+    private var wifiStateRegistered = false
     private var leaveJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var graceUntil = 0L
     private var lastTrusted: String? = null
+
+    /** Whether the place is being watched (null = not known yet, apply on first look). */
+    private var placeWatched: Boolean? = null
     private val evaluateRunnable = Runnable { evaluate() }
+
+    private val wifiStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = scheduleEvaluate()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -64,12 +88,22 @@ class WatcherService : Service() {
         val grace = intent?.getLongExtra(EXTRA_GRACE, DEFAULT_GRACE_MS) ?: DEFAULT_GRACE_MS
         graceUntil = maxOf(graceUntil, SystemClock.elapsedRealtime() + grace)
         if (callback == null) registerCallback()
+        if (!wifiStateRegistered) {
+            ContextCompat.registerReceiver(
+                this, wifiStateReceiver, IntentFilter(WifiManager.WIFI_STATE_CHANGED_ACTION),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            wifiStateRegistered = true
+        }
         scheduleEvaluate()
         return START_STICKY
     }
 
-    /** Called when the app wants us to look again (settings changed, Wi-Fi connected). */
-    fun poke() = main.post { scheduleEvaluate() }
+    /** Look again (settings changed, a receiver fired). [force] re-applies the place watch too. */
+    fun poke(force: Boolean = false) = main.post {
+        if (force) placeWatched = null
+        scheduleEvaluate()
+    }
 
     private fun goForeground(text: String) {
         val n = Notifications.watcher(this, text)
@@ -78,12 +112,17 @@ class WatcherService : Service() {
         ServiceCompat.startForeground(this, Notifications.ID_WATCHER, n, type)
     }
 
-    private fun updateNotification(text: String) {
-        if (!Perms.notifications(this)) return
+    private var lastNotice = ""
+
+    private fun notice(text: String) {
+        if (text == lastNotice || !Perms.notifications(this)) return
+        lastNotice = text
         runCatching {
             NotificationManagerCompat.from(this).notify(Notifications.ID_WATCHER, Notifications.watcher(this, text))
         }
     }
+
+    // ---------------------------------------------------------------- Wi-Fi callbacks
 
     private fun registerCallback() {
         val cm = getSystemService(ConnectivityManager::class.java)
@@ -106,37 +145,73 @@ class WatcherService : Service() {
 
     private fun onNetAvailable(network: Network) {
         if (!networks.containsKey(network)) {
-            networks[network] = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) WifiHelper.legacySsid(this) else null
+            networks[network] = WifiHelper.legacySsid(this)
+            shellNames = null
         }
+        resolveNamesIfNeeded()
         scheduleEvaluate()
     }
 
     private fun onNetCaps(network: Network, caps: NetworkCapabilities) {
-        val ssid = WifiHelper.ssidFrom(caps) ?: networks[network] ?: WifiHelper.legacySsid(this)
+        val before = networks[network]
+        val ssid = WifiHelper.ssidFrom(caps) ?: before ?: WifiHelper.legacySsid(this)
         networks[network] = ssid
-        scheduleEvaluate()
+        if (ssid != before) scheduleEvaluate()
+        resolveNamesIfNeeded()
     }
 
     private fun onNetLost(network: Network) {
         networks.remove(network)
+        shellNames = null
         scheduleEvaluate()
     }
+
+    /** If Android hides a network's name, ask Shizuku once for this set of networks. */
+    private fun resolveNamesIfNeeded() {
+        if (networks.values.none { it == null } || shellNames != null || shellJob?.isActive == true) return
+        shellJob = scope.launch {
+            // Right after a cold start Shizuku may need a moment to hand over its binder.
+            repeat(3) {
+                if (Shell.awaitReady() == ShizukuStatus.READY) {
+                    val names = WifiHelper.shellSsids()
+                    if (!names.isNullOrEmpty()) {
+                        shellNames = names
+                        scheduleEvaluate()
+                        return@launch
+                    }
+                }
+                delay(5_000)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- deciding
 
     private fun scheduleEvaluate() {
         main.removeCallbacks(evaluateRunnable)
         val wait = graceUntil - SystemClock.elapsedRealtime()
-        if (wait > 0) {
-            main.postDelayed(evaluateRunnable, wait)
-        } else {
-            main.post(evaluateRunnable)
-        }
+        if (wait > 0) main.postDelayed(evaluateRunnable, wait) else main.post(evaluateRunnable)
     }
 
-    private fun trustedNow(s: Settings) = networks.values.firstOrNull { s.isTrusted(it) }
+    /** Names of connected Wi-Fi networks, and whether some network is still unnamed. */
+    private fun names(): Pair<List<String>, Boolean> {
+        val known = networks.values.filterNotNull().toMutableList()
+        val unnamed = networks.values.any { it == null }
+        if (!unnamed) return known to false
+        val extra = shellNames
+        if (extra.isNullOrEmpty()) return known to true
+        known += extra.filter { it !in known }
+        return known to false
+    }
 
-    /** True only when we are sure: no Wi-Fi at all, or every Wi-Fi has a known name that isn't yours. */
-    private fun surelyAway(s: Settings) =
-        networks.isEmpty() || networks.values.all { it != null && !s.isTrusted(it) }
+    private fun trustedNow(s: Settings) = names().first.firstOrNull { s.isTrusted(it) }
+
+    /** Wi-Fi is on and we're sure you're not on one of your networks. */
+    private fun surelyOffYourWifi(s: Settings): Boolean {
+        if (networks.isEmpty()) return true
+        val (known, unresolved) = names()
+        return !unresolved && known.none { s.isTrusted(it) }
+    }
 
     private fun evaluate() {
         val s = Store.settings.value
@@ -144,28 +219,71 @@ class WatcherService : Service() {
             stopSelf()
             return
         }
+        val presence = Store.state.value.presence
+        val wifiOn = WifiHelper.wifiEnabled(this)
         val trusted = trustedNow(s)
+        Store.setWifiOffAtHome(!wifiOn && presence == Presence.HOME && trusted == null)
+
         when {
             trusted != null -> {
                 lastTrusted = trusted
                 cancelLeave()
-                releaseWakeLock()
-                updateNotification("On $trusted. Switches when you leave.")
-                if (Store.state.value.presence != Presence.HOME) {
-                    scope.launch { Engine.onReturn(this@WatcherService, trusted) }
-                }
+                watchPlace(false)
+                notice("Home on $trusted. Switches when you leave.")
+                if (presence != Presence.HOME) scope.launch { Engine.onReturn(this@WatcherService, trusted) }
             }
-            surelyAway(s) -> {
-                if (Store.state.value.presence == Presence.HOME) {
-                    scheduleLeave(s.leaveDelaySec)
+
+            !wifiOn -> {
+                // You switched Wi-Fi off. That isn't leaving; use the place instead (if there is one).
+                cancelLeave()
+                if (presence == Presence.HOME) {
+                    val usePlace = s.locationEnabled && s.hasPlace
+                    watchPlace(usePlace)
+                    notice(
+                        if (usePlace) "Wi-Fi is off, so your place tells when you leave."
+                        else "Wi-Fi is off. Set a place to notice you leaving.",
+                    )
                 } else {
-                    stopSelf()
+                    watchPlace(false)
+                    notice("Away. Wi-Fi is off.")
                 }
             }
-            else -> {
-                // Wi-Fi is connected but its name is hidden from us (usually Location is off). Wait.
-                releaseWakeLock()
-                updateNotification("Can't read the Wi-Fi name. Is Location on?")
+
+            surelyOffYourWifi(s) -> {
+                watchPlace(false)
+                when (presence) {
+                    Presence.HOME ->
+                        if (s.wifiLeaveEnabled) scheduleLeave(s.leaveDelaySec)
+                        else notice("Off your Wi-Fi. \"Leaving my Wi-Fi\" is turned off.")
+                    Presence.UNKNOWN -> {
+                        Store.setPresence(Presence.AWAY, "Not on your Wi-Fi")
+                        notice("Away. Waiting for your Wi-Fi.")
+                    }
+                    Presence.AWAY -> notice("Away. Waiting for your Wi-Fi.")
+                }
+            }
+
+            else -> notice("Can't read the Wi-Fi name. Is Shizuku running?")
+        }
+    }
+
+    private fun watchPlace(on: Boolean) {
+        if (placeWatched == on) return
+        placeWatched = on
+        val ctx = this
+        scope.launch {
+            if (!on) {
+                Geo.remove(ctx)
+                return@launch
+            }
+            if (!Perms.locationOn(ctx)) {
+                val r = Actions.run(mapOf(Toggle.LOCATION to Mode.ON))
+                Store.log("Wi-Fi is off: turned Location on", "So AutoSwitch can notice you leaving your place.", r.all { it.ok })
+            } else {
+                Store.log("Wi-Fi is off: watching your place", "Turning Wi-Fi off doesn't count as leaving.")
+            }
+            if (!Geo.add(ctx, Store.settings.value)) {
+                Store.log("Couldn't watch your place", "Allow location \"All the time\" for AutoSwitch.", ok = false)
             }
         }
     }
@@ -173,23 +291,27 @@ class WatcherService : Service() {
     private fun scheduleLeave(delaySec: Int) {
         if (leaveJob?.isActive == true) return
         val name = lastTrusted ?: Store.state.value.detail.ifBlank { "your Wi-Fi" }
-        updateNotification(if (delaySec > 0) "Left $name. Switching in ${delaySec}s unless it reconnects." else "Left $name.")
+        notice("Left $name. Switching in ${delaySec}s unless it reconnects.")
         // A short wake lock so the countdown isn't stretched by deep sleep. Released as soon as it's done.
         holdWakeLock(delaySec * 1_000L + 20_000L)
         leaveJob = scope.launch {
-            if (delaySec > 0) delay(delaySec * 1_000L)
+            delay(delaySec * 1_000L)
             val s = Store.settings.value
-            if (s.needsWatcher && trustedNow(s) == null && surelyAway(s)) {
+            // Still off your Wi-Fi, and Wi-Fi wasn't simply switched off in the meantime?
+            if (s.needsWatcher && s.wifiLeaveEnabled && WifiHelper.wifiEnabled(this@WatcherService) &&
+                trustedNow(s) == null && surelyOffYourWifi(s)
+            ) {
                 Engine.onLeave(this@WatcherService, "Left $name")
-                stopSelf()
             }
             releaseWakeLock()
+            scheduleEvaluate()
         }
     }
 
     private fun cancelLeave() {
-        leaveJob?.cancel()
+        if (leaveJob?.isActive == true) leaveJob?.cancel()
         leaveJob = null
+        releaseWakeLock()
     }
 
     private fun holdWakeLock(ms: Long) {
@@ -210,6 +332,9 @@ class WatcherService : Service() {
         main.removeCallbacks(evaluateRunnable)
         callback?.let { runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } }
         callback = null
+        if (wifiStateRegistered) runCatching { unregisterReceiver(wifiStateReceiver) }
+        wifiStateRegistered = false
+        Store.setWifiOffAtHome(false)
         scope.cancel()
         releaseWakeLock()
         super.onDestroy()

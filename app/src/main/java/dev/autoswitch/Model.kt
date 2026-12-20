@@ -14,6 +14,7 @@ enum class Toggle(val label: String) {
     BLUETOOTH("Bluetooth"),
     WIFI("Wi-Fi"),
     BATTERY_SAVER("Battery saver"),
+    LOCATION("Location"),
 }
 
 enum class Mode { ON, OFF, SKIP }
@@ -49,8 +50,18 @@ data class Settings(
 ) {
     val hasPlace get() = lat != null && lng != null
 
-    /** The watcher service is only needed to notice a Wi-Fi disconnect. */
-    val needsWatcher get() = enabled && wifiLeaveEnabled && ssids.isNotEmpty()
+    /** The watcher notices Wi-Fi connecting and disconnecting, so it runs whenever there are networks to watch. */
+    val needsWatcher get() = enabled && ssids.isNotEmpty()
+
+    /** If bedtime turns Wi-Fi off, it always comes back on when sleep time ends. */
+    val effectiveWakeActions: Map<Toggle, Mode>
+        get() = if (sleepActions[Toggle.WIFI] == Mode.OFF) wakeActions + (Toggle.WIFI to Mode.ON) else wakeActions
+
+    /** Location can't be switched off at bedtime or when you're back home. */
+    fun sanitized() = copy(
+        returnActions = returnActions.filterNot { it.key == Toggle.LOCATION && it.value == Mode.OFF },
+        sleepActions = sleepActions.filterNot { it.key == Toggle.LOCATION && it.value == Mode.OFF },
+    )
 
     fun isTrusted(ssid: String?): Boolean =
         ssid != null && ssids.any { it == ssid }
@@ -72,6 +83,14 @@ object Store {
     private val _state = MutableStateFlow(StateInfo())
     private val _log = MutableStateFlow<List<LogEntry>>(emptyList())
     private val _sleepActive = MutableStateFlow(false)
+    private val _wifiOffAtHome = MutableStateFlow(false)
+
+    /** You're home but Wi-Fi is switched off, so your place is used to tell when you leave. */
+    val wifiOffAtHome: StateFlow<Boolean> = _wifiOffAtHome.asStateFlow()
+
+    fun setWifiOffAtHome(on: Boolean) {
+        _wifiOffAtHome.value = on
+    }
 
     /** True between the start and end of sleep time, once bedtime has been handled. */
     val sleepActive: StateFlow<Boolean> = _sleepActive.asStateFlow()
@@ -106,7 +125,7 @@ object Store {
 
     @Synchronized
     fun update(transform: (Settings) -> Settings): Settings {
-        val next = transform(_settings.value)
+        val next = transform(_settings.value).sanitized()
         writeSettings(next)
         _settings.value = next
         return next
@@ -132,7 +151,7 @@ object Store {
             sleepEndMin = prefs.getInt("sleep_end", d.sleepEndMin),
             sleepActions = prefs.getString("sleep_actions", null)?.let { decodeActions(it) } ?: d.sleepActions,
             wakeActions = prefs.getString("wake_actions", null)?.let { decodeActions(it) } ?: d.wakeActions,
-        )
+        ).sanitized()
     }
 
     private fun writeSettings(s: Settings) {

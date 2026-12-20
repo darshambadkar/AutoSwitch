@@ -50,7 +50,7 @@ object Sleep {
             Store.setSleepActive(false)
             // If AutoSwitch itself was turned off, just stop sleeping without switching anything.
             if (s.enabled) {
-                val r = Actions.run(s.wakeActions)
+                val r = Actions.run(s.effectiveWakeActions)
                 Engine.report(ctx, s, "Sleep time ended", r, Notifications.ID_SLEEP)
                 woke = true
             }

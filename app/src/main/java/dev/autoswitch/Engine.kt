@@ -20,8 +20,6 @@ object Engine {
             val prev = Store.state.value.presence
             Store.setPresence(Presence.HOME, ssid)
             if (prev != Presence.HOME) {
-                // Start watching the place again: it only matters while you're home.
-                if (s.locationEnabled && s.hasPlace) Geo.add(ctx, s)
                 val results = Actions.run(s.returnActions)
                 report(ctx, s, "Back on $ssid", results, Notifications.ID_RETURN)
                 Notifications.cancel(ctx, Notifications.ID_LEAVE)
@@ -40,10 +38,10 @@ object Engine {
             // You've left, so the place no longer matters until you're back on your Wi-Fi.
             // Dropping the geofence means Play services does no location work for us while away.
             Geo.remove(ctx)
+            Store.setWifiOffAtHome(false)
             val results = Actions.run(s.leaveActions)
             report(ctx, s, reason, results, Notifications.ID_LEAVE)
             Notifications.cancel(ctx, Notifications.ID_RETURN)
-            // If the place fired first, the Wi-Fi watcher has nothing left to do: let it stop.
             WatcherService.instance?.poke()
         }
     }
@@ -69,8 +67,8 @@ object Engine {
         val s = Store.settings.value
         if (!s.enabled || Store.sleepActive.value) {
             // Off or asleep: nothing is registered, so nothing can wake AutoSwitch except its one alarm.
-            WifiWake.unregister(ctx)
             Geo.remove(ctx)
+            Store.setWifiOffAtHome(false)
             stopWatcher(ctx)
             return
         }
@@ -86,14 +84,17 @@ object Engine {
             }
         }
 
-        if (s.ssids.isNotEmpty()) WifiWake.register(ctx) else WifiWake.unregister(ctx)
-
+        // The place is only watched while you're home with Wi-Fi off; the watcher decides that.
         val away = Store.state.value.presence == Presence.AWAY
-        if (s.locationEnabled && s.hasPlace && !away) Geo.add(ctx, s) else Geo.remove(ctx)
+        if (!s.locationEnabled || !s.hasPlace || away) {
+            Geo.remove(ctx)
+            Store.setWifiOffAtHome(false)
+        }
 
-        if (s.needsWatcher && Store.state.value.presence == Presence.HOME) {
+        if (s.needsWatcher) {
             startWatcher(ctx, if (bootGraceMs > 0) bootGraceMs else WatcherService.DEFAULT_GRACE_MS)
-        } else if (!s.needsWatcher) {
+            WatcherService.instance?.poke(force = true)
+        } else {
             stopWatcher(ctx)
         }
     }
@@ -103,7 +104,7 @@ object Engine {
         Store.setPresence(Presence.UNKNOWN, "")
         if (s.ssids.isEmpty()) return
         var snap = WifiHelper.snapshot(ctx)
-        if (!snap.connected && s.wakeActions[Toggle.WIFI] == Mode.ON) {
+        if (!snap.connected && s.effectiveWakeActions[Toggle.WIFI] == Mode.ON) {
             // Wi-Fi was just switched back on: give it up to 20 s to reconnect.
             repeat(10) {
                 if (snap.connected) return@repeat
@@ -135,7 +136,7 @@ object Engine {
                 ctx, 3, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             Store.log(
-                "Couldn't start watching Wi-Fi",
+                "Couldn't start the Wi-Fi watcher",
                 "Set AutoSwitch's battery use to Unrestricted so Android lets it start in the background.",
                 ok = false,
             )

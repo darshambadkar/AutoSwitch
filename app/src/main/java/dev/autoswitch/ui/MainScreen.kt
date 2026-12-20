@@ -149,7 +149,7 @@ private data class Checks(
     }
 
     val pending get() = listOf(
-        shizuku == ShizukuStatus.READY, fine, background, locationOn, battery, notifications,
+        shizuku == ShizukuStatus.READY, fine, background, battery, notifications,
     ).count { !it }
 }
 
@@ -158,6 +158,7 @@ private fun Toggle.icon(): ImageVector = when (this) {
     Toggle.BLUETOOTH -> Icons.Rounded.Bluetooth
     Toggle.WIFI -> Icons.Rounded.Wifi
     Toggle.BATTERY_SAVER -> Icons.Rounded.BatterySaver
+    Toggle.LOCATION -> Icons.Rounded.LocationOn
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -169,6 +170,7 @@ fun MainScreen(tick: Int) {
     val state by Store.state.collectAsStateWithLifecycle()
     val log by Store.log.collectAsStateWithLifecycle()
     val sleeping by Store.sleepActive.collectAsStateWithLifecycle()
+    val wifiOffAtHome by Store.wifiOffAtHome.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
 
     var localTick by remember { mutableIntStateOf(0) }
@@ -220,7 +222,7 @@ fun MainScreen(tick: Int) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                StatusCard(settings, state, sleeping) { on ->
+                StatusCard(settings, state, sleeping, wifiOffAtHome) { on ->
                     if (on) Store.setPresence(Presence.UNKNOWN, "")
                     change(rearm = true) { it.copy(enabled = on) }
                 }
@@ -270,7 +272,7 @@ fun MainScreen(tick: Int) {
                 NetworksCard(
                     settings = settings,
                     currentSsid = currentSsid,
-                    canSeeNames = checks.fine && checks.locationOn,
+                    canSeeNames = currentSsid != null || (checks.fine && checks.locationOn),
                     onAdd = { ssid ->
                         val name = ssid.trim()
                         if (name.isNotEmpty() && name !in settings.ssids) {
@@ -317,7 +319,7 @@ fun MainScreen(tick: Int) {
             item {
                 ActionsCard(
                     title = "When I leave",
-                    subtitle = "Your Wi-Fi or your place, whichever happens first.",
+                    subtitle = "When you lose your Wi-Fi, or leave your place while Wi-Fi is off.",
                     actions = settings.leaveActions,
                     warning = if (settings.leaveActions[Toggle.WIFI] == Mode.OFF)
                         "With Wi-Fi off, AutoSwitch can't see you get back home until you turn Wi-Fi on again." else null,
@@ -337,6 +339,7 @@ fun MainScreen(tick: Int) {
                     title = "When I'm back on my Wi-Fi",
                     subtitle = "Only reconnecting to your Wi-Fi counts, not entering the place.",
                     actions = settings.returnActions,
+                    noOff = setOf(Toggle.LOCATION),
                     warning = if (settings.returnActions[Toggle.WIFI] == Mode.OFF)
                         "Turning Wi-Fi off when you get home would count as leaving straight away." else null,
                     onChange = { t, m -> change { it.copy(returnActions = it.returnActions + (t to m)) } },
@@ -365,8 +368,8 @@ fun MainScreen(tick: Int) {
                         title = "At bedtime",
                         subtitle = "Switched when sleep time starts.",
                         actions = settings.sleepActions,
-                        warning = if (settings.sleepActions[Toggle.WIFI] == Mode.OFF && settings.wakeActions[Toggle.WIFI] != Mode.ON)
-                            "Also turn Wi-Fi on when sleep time ends, or AutoSwitch will think you're away in the morning." else null,
+                        noOff = setOf(Toggle.LOCATION),
+                        warning = null,
                         onChange = { t, m -> change { it.copy(sleepActions = it.sleepActions + (t to m)) } },
                         onRun = {
                             scope.launch {
@@ -382,11 +385,13 @@ fun MainScreen(tick: Int) {
                         title = "When sleep time ends",
                         subtitle = "Then AutoSwitch checks where you are and applies your home or away switches.",
                         actions = settings.wakeActions,
+                        locked = if (settings.sleepActions[Toggle.WIFI] == Mode.OFF) mapOf(Toggle.WIFI to Mode.ON) else emptyMap(),
+                        lockedNote = "Wi-Fi always comes back on, because bedtime turns it off.",
                         warning = null,
                         onChange = { t, m -> change { it.copy(wakeActions = it.wakeActions + (t to m)) } },
                         onRun = {
                             scope.launch {
-                                val r = Actions.run(settings.wakeActions)
+                                val r = Actions.run(settings.effectiveWakeActions)
                                 Store.log("Test: wake-up switches", Actions.summarize(r), r.all { it.ok })
                                 toast(Actions.summarize(r))
                             }
@@ -461,7 +466,7 @@ private fun SwitchRow(icon: ImageVector, title: String, subtitle: String, checke
 // ---------------------------------------------------------------- status
 
 @Composable
-private fun StatusCard(settings: Settings, state: StateInfo, sleeping: Boolean, onToggle: (Boolean) -> Unit) {
+private fun StatusCard(settings: Settings, state: StateInfo, sleeping: Boolean, wifiOff: Boolean, onToggle: (Boolean) -> Unit) {
     val on = settings.enabled
     val (icon, headline, body) = when {
         !on -> Triple(Icons.Rounded.PauseCircle, "Paused", "Nothing will switch until you turn AutoSwitch on.")
@@ -469,8 +474,14 @@ private fun StatusCard(settings: Settings, state: StateInfo, sleeping: Boolean, 
             Icons.Rounded.Bedtime, "Sleeping",
             "Fully stopped until ${formatTime(settings.sleepEndMin)}. Nothing of AutoSwitch runs overnight.",
         )
-        settings.ssids.isEmpty() && !settings.locationEnabled ->
+        settings.ssids.isEmpty() ->
             Triple(Icons.Rounded.HourglassEmpty, "Almost ready", "Add your Wi-Fi network below.")
+        state.presence == Presence.HOME && wifiOff ->
+            Triple(
+                Icons.Rounded.Home, "Home, Wi-Fi off",
+                if (settings.locationEnabled && settings.hasPlace) "Turning Wi-Fi off isn't leaving. Your place tells when you leave."
+                else "Turning Wi-Fi off isn't leaving. Set a place below so AutoSwitch can tell when you leave.",
+            )
         state.presence == Presence.HOME ->
             Triple(Icons.Rounded.Home, "Home", "On ${state.detail}. Switches when you leave.")
         state.presence == Presence.AWAY ->
@@ -536,10 +547,9 @@ private fun SetupCard(
         SetupRow(checks.fine, Icons.Rounded.LocationOn, "Allow location", "Android only shares Wi-Fi names with apps that have it.", "Allow", onFine)
         SetupRow(
             checks.background, Icons.Rounded.LocationOn, "Allow location all the time",
-            "Lets it read the Wi-Fi name and notice leaving your place while the app is closed. Pick \"Allow all the time\".",
+            "Needed to watch your place while Wi-Fi is off. Pick \"Allow all the time\".",
             "Allow", onBackground,
         )
-        SetupRow(checks.locationOn, Icons.Rounded.MyLocation, "Turn Location on", "Wi-Fi names and places are hidden while it's off.", "Settings", onLocationOn)
         SetupRow(
             checks.battery, Icons.Rounded.BatterySaver, "Set battery use to Unrestricted",
             "Lets Android restart the Wi-Fi watcher in the background. It costs nothing because AutoSwitch sleeps until Wi-Fi changes.",
@@ -692,7 +702,8 @@ private fun TriggersCard(
     SectionCard {
         SectionHeader("What counts as leaving")
         SwitchRow(
-            Icons.Rounded.WifiOff, "Leaving my Wi-Fi", "When you disconnect from all of your networks. Uses no extra battery.",
+            Icons.Rounded.WifiOff, "Leaving my Wi-Fi",
+            "When you lose all of your networks while Wi-Fi is on. Switching Wi-Fi off yourself doesn't count.",
             settings.wifiLeaveEnabled, onWifiLeave,
         )
         AnimatedVisibility(settings.wifiLeaveEnabled) {
@@ -722,8 +733,9 @@ private fun TriggersCard(
         HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 16.dp))
 
         SwitchRow(
-            Icons.Rounded.LocationOn, "Leaving a place",
-            "When you move outside a circle around a place. Uses a little battery while you're home, none while you're away.",
+            Icons.Rounded.LocationOn, "Use a place while Wi-Fi is off",
+            "If you switch Wi-Fi off at home, leaving this place counts as leaving instead. " +
+                "Location is only used while Wi-Fi is off, and AutoSwitch turns it on if needed.",
             settings.locationEnabled, onLocation,
         )
         AnimatedVisibility(settings.locationEnabled) {
@@ -959,6 +971,9 @@ private fun ActionsCard(
     warning: String?,
     onChange: (Toggle, Mode) -> Unit,
     onRun: () -> Unit,
+    noOff: Set<Toggle> = emptySet(),
+    locked: Map<Toggle, Mode> = emptyMap(),
+    lockedNote: String? = null,
 ) {
     SectionCard {
         SectionHeader(title, subtitle) {
@@ -969,7 +984,8 @@ private fun ActionsCard(
             }
         }
         Toggle.entries.forEach { t ->
-            val mode = actions[t] ?: Mode.SKIP
+            val lockedMode = locked[t]
+            val mode = lockedMode ?: actions[t] ?: Mode.SKIP
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -981,14 +997,41 @@ private fun ActionsCard(
                 val options = listOf(Mode.ON to "On", Mode.OFF to "Off", Mode.SKIP to "Skip")
                 SingleChoiceSegmentedButtonRow(Modifier.width(174.dp)) {
                     options.forEachIndexed { i, (m, label) ->
+                        // Greyed out: a locked row, or "Off" where it isn't allowed.
+                        val allowed = lockedMode == null && !(m == Mode.OFF && t in noOff)
                         SegmentedButton(
                             selected = mode == m,
                             onClick = { onChange(t, m) },
+                            enabled = allowed,
                             shape = SegmentedButtonDefaults.itemShape(i, options.size),
                             icon = {},
-                        ) { Text(label) }
+                        ) {
+                            Text(
+                                label,
+                                color = if (allowed) Color.Unspecified
+                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+                            )
+                        }
                     }
                 }
+            }
+        }
+        if (locked.isNotEmpty() && lockedNote != null) {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Info, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(12.dp))
+                Text(lockedNote, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (noOff.isNotEmpty()) {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Info, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    "Location can't be turned off here, so your place keeps working if you switch Wi-Fi off.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
         if (warning != null) {
@@ -1059,15 +1102,9 @@ private fun MoreCard(notify: Boolean, onNotify: (Boolean) -> Unit) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("How it saves battery", style = MaterialTheme.typography.titleSmall)
             Text(
-                "Away: nothing of AutoSwitch runs, and it does no location or Wi-Fi scanning. " +
-                    "Android wakes it for a moment only when a Wi-Fi network connects.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                "Home: a small watcher waits for your Wi-Fi to drop. It has no timers and doesn't poll, " +
-                    "so it uses no CPU until the connection changes. Android requires it to show a notification, " +
-                    "which you can hide by long-pressing it.",
+                "Home and away: a small watcher waits for Wi-Fi to connect, drop or be switched off. It has no timers, " +
+                    "doesn't poll and does no scanning, so it uses no CPU until something changes. Android requires " +
+                    "it to show a notification, which you can hide by long-pressing it.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1077,8 +1114,8 @@ private fun MoreCard(notify: Boolean, onNotify: (Boolean) -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                "Places (optional): Google Play services checks your location every few minutes, only while you're home. " +
-                    "Leaving your Wi-Fi alone uses no extra battery.",
+                "Place (optional): Google Play services checks your location every few minutes, only while you're " +
+                    "home with Wi-Fi switched off. The rest of the time, no location is used.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

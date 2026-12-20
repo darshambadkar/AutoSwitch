@@ -23,6 +23,10 @@ object Actions {
                 arrayOf("cmd", "power", "set-mode", if (on) "1" else "0"),
                 arrayOf("settings", "put", "global", "low_power", if (on) "1" else "0"),
             )
+            Toggle.LOCATION -> arrayOf(
+                arrayOf("cmd", "location", "set-location-enabled", if (on) "true" else "false"),
+                arrayOf("settings", "put", "secure", "location_mode", if (on) "3" else "0"),
+            )
         }
     }
 

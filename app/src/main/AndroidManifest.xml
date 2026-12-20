@@ -44,8 +44,8 @@
             </intent-filter>
         </activity>
 
-        <!-- Runs only while you are connected to one of your Wi-Fi networks.
-             It holds a network callback and does nothing until the connection drops. -->
+        <!-- Runs while AutoSwitch is on, except during sleep time. It holds a network callback
+             and does nothing until Wi-Fi connects, disconnects or is switched off. -->
         <service
             android:name=".WatcherService"
             android:exported="false"
@@ -55,12 +55,7 @@
                 android:value="Notices when the device disconnects from the user's chosen Wi-Fi networks so it can switch mobile data and Bluetooth." />
         </service>
 
-        <!-- Android wakes this when any Wi-Fi network connects, even if the app is not running. -->
-        <receiver
-            android:name=".WifiReceiver"
-            android:exported="false" />
-
-        <!-- Google Play services wakes this when you leave the chosen place. -->
+        <!-- Google Play services wakes this when you leave the chosen place (only watched while Wi-Fi is off). -->
         <receiver
             android:name=".GeofenceReceiver"
             android:exported="false" />
