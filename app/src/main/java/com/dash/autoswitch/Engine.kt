@@ -1,4 +1,4 @@
-package dev.autoswitch
+package com.dash.autoswitch
 
 import android.app.PendingIntent
 import android.content.Context

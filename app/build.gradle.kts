@@ -6,15 +6,15 @@ plugins {
 }
 
 android {
-    namespace = "dev.autoswitch"
+    namespace = "com.dash.autoswitch"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.autoswitch"
+        applicationId = "com.dash.autoswitch"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
     }
 
     // The release key is kept out of git. Without it, release builds fall back to the debug key.

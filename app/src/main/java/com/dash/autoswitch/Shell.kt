@@ -1,4 +1,4 @@
-package dev.autoswitch
+package com.dash.autoswitch
 
 import android.content.pm.PackageManager
 import kotlinx.coroutines.Dispatchers

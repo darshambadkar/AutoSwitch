@@ -1,4 +1,4 @@
-package dev.autoswitch
+package com.dash.autoswitch
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

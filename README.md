@@ -14,6 +14,8 @@ and switches them back when you reconnect to your Wi-Fi. Uses Shizuku for the sw
 - **Coming back:** reconnecting to one of your networks. Never by location.
 - **Location switch:** "Off" isn't allowed at bedtime or when you're back home.
 
+Package name: `com.dash.autoswitch`
+
 ## Install and set up
 1. Install `AutoSwitch.apk` (allow installs from your file manager or browser if asked).
 2. Make sure Shizuku is running, open AutoSwitch and work through the **Finish setting up** card:

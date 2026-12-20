@@ -1,4 +1,4 @@
-package dev.autoswitch
+package com.dash.autoswitch
 
 data class ActionResult(val toggle: Toggle, val mode: Mode, val ok: Boolean, val message: String)
 
