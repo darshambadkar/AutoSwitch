@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -15,7 +16,7 @@ object Engine {
     suspend fun onReturn(ctx: Context, ssid: String) {
         mutex.withLock {
             val s = Store.settings.value
-            if (!s.enabled) return
+            if (!s.enabled || Store.sleepActive.value) return
             val prev = Store.state.value.presence
             Store.setPresence(Presence.HOME, ssid)
             if (prev != Presence.HOME) {
@@ -33,7 +34,7 @@ object Engine {
     suspend fun onLeave(ctx: Context, reason: String) {
         mutex.withLock {
             val s = Store.settings.value
-            if (!s.enabled) return
+            if (!s.enabled || Store.sleepActive.value) return
             if (Store.state.value.presence == Presence.AWAY) return
             Store.setPresence(Presence.AWAY, reason)
             // You've left, so the place no longer matters until you're back on your Wi-Fi.
@@ -47,7 +48,7 @@ object Engine {
         }
     }
 
-    private fun report(ctx: Context, s: Settings, title: String, results: List<ActionResult>, id: Int) {
+    fun report(ctx: Context, s: Settings, title: String, results: List<ActionResult>, id: Int) {
         val ok = results.all { it.ok }
         val text = Actions.summarize(results)
         Store.log(title, text, ok)
@@ -63,13 +64,18 @@ object Engine {
      * [fromUi] means the app is open, so we may also work out where you are right now.
      */
     suspend fun arm(ctx: Context, fromUi: Boolean, bootGraceMs: Long = 0L) {
+        // Start or end sleep time if the clock says so, and set the alarm for the next change.
+        val woke = Sleep.sync(ctx)
         val s = Store.settings.value
-        if (!s.enabled) {
+        if (!s.enabled || Store.sleepActive.value) {
+            // Off or asleep: nothing is registered, so nothing can wake AutoSwitch except its one alarm.
             WifiWake.unregister(ctx)
             Geo.remove(ctx)
             stopWatcher(ctx)
             return
         }
+
+        if (woke) resumeAfterSleep(ctx, s)
 
         if (fromUi && Store.state.value.presence == Presence.UNKNOWN && s.ssids.isNotEmpty()) {
             val snap = WifiHelper.snapshot(ctx)
@@ -92,7 +98,29 @@ object Engine {
         }
     }
 
+    /** After sleep time, work out where you are and apply the matching home or away switches. */
+    private suspend fun resumeAfterSleep(ctx: Context, s: Settings) {
+        Store.setPresence(Presence.UNKNOWN, "")
+        if (s.ssids.isEmpty()) return
+        var snap = WifiHelper.snapshot(ctx)
+        if (!snap.connected && s.wakeActions[Toggle.WIFI] == Mode.ON) {
+            // Wi-Fi was just switched back on: give it up to 20 s to reconnect.
+            repeat(10) {
+                if (snap.connected) return@repeat
+                delay(2_000)
+                snap = WifiHelper.snapshot(ctx)
+            }
+        }
+        val trusted = snap.known.firstOrNull { s.isTrusted(it) }
+        when {
+            trusted != null -> onReturn(ctx, trusted)
+            !snap.hasUnknown -> onLeave(ctx, "Away from your Wi-Fi after sleep time")
+            // Connected, but the name is hidden: wait for the next Wi-Fi event to decide.
+        }
+    }
+
     fun startWatcher(ctx: Context, graceMs: Long = WatcherService.DEFAULT_GRACE_MS) {
+        if (Store.sleepActive.value) return
         WatcherService.instance?.let {
             it.poke()
             return

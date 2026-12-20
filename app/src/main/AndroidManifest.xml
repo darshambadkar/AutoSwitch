@@ -15,6 +15,15 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- Sleep time uses one alarm at its start and one at its end.
+         Android 12: SCHEDULE_EXACT_ALARM is granted by default. Android 13+: USE_EXACT_ALARM is
+         granted at install. (Google Play only allows USE_EXACT_ALARM for alarm-style apps, so
+         drop it there and let the inexact fallback in Sleep.kt take over.) -->
+    <uses-permission
+        android:name="android.permission.SCHEDULE_EXACT_ALARM"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+
     <application
         android:name=".App"
         android:allowBackup="false"
@@ -62,8 +71,15 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
+
+        <!-- Fires only at the start and end of sleep time. -->
+        <receiver
+            android:name=".SleepReceiver"
+            android:exported="false" />
 
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

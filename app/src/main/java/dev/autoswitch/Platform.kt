@@ -205,6 +205,7 @@ object Notifications {
     const val ID_LEAVE = 10
     const val ID_RETURN = 11
     const val ID_PROBLEM = 12
+    const val ID_SLEEP = 13
 
     fun createChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)

@@ -63,4 +63,16 @@ class ScreenTest {
         )
         shoot()
     }
+
+    @Test
+    fun sleeping() {
+        val now = System.currentTimeMillis()
+        Store.preview(
+            Settings(enabled = true, ssids = listOf("Home WiFi"), sleepEnabled = true),
+            StateInfo(Presence.HOME, now - 3_600_000, "Home WiFi"),
+            listOf(LogEntry(now - 600_000, "Sleep time started", "Mobile data off, Bluetooth off, Battery saver on", true)),
+            sleeping = true,
+        )
+        shoot()
+    }
 }

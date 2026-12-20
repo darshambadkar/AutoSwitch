@@ -57,7 +57,7 @@ class WatcherService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         goForeground("Starting…")
-        if (!Store.settings.value.needsWatcher) {
+        if (!Store.settings.value.needsWatcher || Store.sleepActive.value) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -140,7 +140,7 @@ class WatcherService : Service() {
 
     private fun evaluate() {
         val s = Store.settings.value
-        if (!s.needsWatcher) {
+        if (!s.needsWatcher || Store.sleepActive.value) {
             stopSelf()
             return
         }

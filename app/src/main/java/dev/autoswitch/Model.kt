@@ -36,6 +36,16 @@ data class Settings(
         Toggle.BLUETOOTH to Mode.OFF,
     ),
     val notifyOnRun: Boolean = true,
+    // Sleep time: a nightly window where AutoSwitch shuts down completely.
+    val sleepEnabled: Boolean = false,
+    val sleepStartMin: Int = 23 * 60,
+    val sleepEndMin: Int = 7 * 60,
+    val sleepActions: Map<Toggle, Mode> = mapOf(
+        Toggle.MOBILE_DATA to Mode.OFF,
+        Toggle.BLUETOOTH to Mode.OFF,
+        Toggle.BATTERY_SAVER to Mode.ON,
+    ),
+    val wakeActions: Map<Toggle, Mode> = mapOf(Toggle.BATTERY_SAVER to Mode.OFF),
 ) {
     val hasPlace get() = lat != null && lng != null
 
@@ -61,6 +71,10 @@ object Store {
     private val _settings = MutableStateFlow(Settings())
     private val _state = MutableStateFlow(StateInfo())
     private val _log = MutableStateFlow<List<LogEntry>>(emptyList())
+    private val _sleepActive = MutableStateFlow(false)
+
+    /** True between the start and end of sleep time, once bedtime has been handled. */
+    val sleepActive: StateFlow<Boolean> = _sleepActive.asStateFlow()
 
     val settings: StateFlow<Settings> = _settings.asStateFlow()
     val state: StateFlow<StateInfo> = _state.asStateFlow()
@@ -77,10 +91,12 @@ object Store {
             detail = prefs.getString("presence_detail", "") ?: "",
         )
         _log.value = readLog()
+        _sleepActive.value = prefs.getBoolean("sleep_active", false)
     }
 
     /** Only for rendering the screen in screenshot tests. */
-    fun preview(settings: Settings, state: StateInfo, log: List<LogEntry>) {
+    fun preview(settings: Settings, state: StateInfo, log: List<LogEntry>, sleeping: Boolean = false) {
+        _sleepActive.value = sleeping
         _settings.value = settings
         _state.value = state
         _log.value = log
@@ -111,6 +127,11 @@ object Store {
             leaveActions = prefs.getString("leave_actions", null)?.let { decodeActions(it) } ?: d.leaveActions,
             returnActions = prefs.getString("return_actions", null)?.let { decodeActions(it) } ?: d.returnActions,
             notifyOnRun = prefs.getBoolean("notify", d.notifyOnRun),
+            sleepEnabled = prefs.getBoolean("sleep_enabled", d.sleepEnabled),
+            sleepStartMin = prefs.getInt("sleep_start", d.sleepStartMin),
+            sleepEndMin = prefs.getInt("sleep_end", d.sleepEndMin),
+            sleepActions = prefs.getString("sleep_actions", null)?.let { decodeActions(it) } ?: d.sleepActions,
+            wakeActions = prefs.getString("wake_actions", null)?.let { decodeActions(it) } ?: d.wakeActions,
         )
     }
 
@@ -127,6 +148,11 @@ object Store {
             .putString("leave_actions", encodeActions(s.leaveActions))
             .putString("return_actions", encodeActions(s.returnActions))
             .putBoolean("notify", s.notifyOnRun)
+            .putBoolean("sleep_enabled", s.sleepEnabled)
+            .putInt("sleep_start", s.sleepStartMin)
+            .putInt("sleep_end", s.sleepEndMin)
+            .putString("sleep_actions", encodeActions(s.sleepActions))
+            .putString("wake_actions", encodeActions(s.wakeActions))
             .commit()
     }
 
@@ -158,6 +184,12 @@ object Store {
             .putString("presence_detail", detail)
             .commit()
         _state.value = info
+    }
+
+    @Synchronized
+    fun setSleepActive(on: Boolean) {
+        prefs.edit().putBoolean("sleep_active", on).commit()
+        _sleepActive.value = on
     }
 
     // ---------- activity log ----------

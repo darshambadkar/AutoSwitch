@@ -19,10 +19,17 @@ and switches them back when you reconnect to your Wi-Fi. Uses Shizuku for the sw
 - Leave Wi-Fi or the place: mobile data **on**.
 - Back on your Wi-Fi: mobile data **off**, Bluetooth **off**.
 
+## Sleep time
+Optional nightly window (default 11:00 PM to 7:00 AM). At bedtime it switches what you choose
+(default: mobile data off, Bluetooth off, Battery Saver on), then unregisters everything: no watcher,
+no geofence, no Wi-Fi wake-ups. One alarm at the end of sleep time switches what you choose
+(default: Battery Saver off), checks where you are and applies your home or away switches.
+
 ## Battery
 - Away: nothing runs. Android wakes the app only when a Wi-Fi network connects.
 - Home: an idle watcher (no timers, no polling) waits for the Wi-Fi to drop.
 - Place (optional): a Play services geofence with a 5-minute delivery window, active only while you're home.
+- Sleep time (optional): nothing runs or is registered, apart from one alarm at each end.
 
 ## Notes
 - Shizuku must be running for switches to work. On non-rooted phones it has to be restarted after a reboot.

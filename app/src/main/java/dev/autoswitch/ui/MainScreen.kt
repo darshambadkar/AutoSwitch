@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.automirrored.rounded.DirectionsWalk
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -114,6 +117,14 @@ import dev.autoswitch.Toggle
 import dev.autoswitch.WifiHelper
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import java.util.Locale
 
 private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
@@ -157,6 +168,7 @@ fun MainScreen(tick: Int) {
     val settings by Store.settings.collectAsStateWithLifecycle()
     val state by Store.state.collectAsStateWithLifecycle()
     val log by Store.log.collectAsStateWithLifecycle()
+    val sleeping by Store.sleepActive.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
 
     var localTick by remember { mutableIntStateOf(0) }
@@ -208,7 +220,7 @@ fun MainScreen(tick: Int) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                StatusCard(settings, state) { on ->
+                StatusCard(settings, state, sleeping) { on ->
                     if (on) Store.setPresence(Presence.UNKNOWN, "")
                     change(rearm = true) { it.copy(enabled = on) }
                 }
@@ -338,6 +350,51 @@ fun MainScreen(tick: Int) {
                 )
             }
 
+            item {
+                SleepCard(
+                    settings = settings,
+                    onEnabled = { on -> change(rearm = true) { it.copy(sleepEnabled = on) } },
+                    onStart = { m -> change(rearm = true) { it.copy(sleepStartMin = m) } },
+                    onEnd = { m -> change(rearm = true) { it.copy(sleepEndMin = m) } },
+                )
+            }
+
+            if (settings.sleepEnabled) {
+                item {
+                    ActionsCard(
+                        title = "At bedtime",
+                        subtitle = "Switched when sleep time starts.",
+                        actions = settings.sleepActions,
+                        warning = if (settings.sleepActions[Toggle.WIFI] == Mode.OFF && settings.wakeActions[Toggle.WIFI] != Mode.ON)
+                            "Also turn Wi-Fi on when sleep time ends, or AutoSwitch will think you're away in the morning." else null,
+                        onChange = { t, m -> change { it.copy(sleepActions = it.sleepActions + (t to m)) } },
+                        onRun = {
+                            scope.launch {
+                                val r = Actions.run(settings.sleepActions)
+                                Store.log("Test: bedtime switches", Actions.summarize(r), r.all { it.ok })
+                                toast(Actions.summarize(r))
+                            }
+                        },
+                    )
+                }
+                item {
+                    ActionsCard(
+                        title = "When sleep time ends",
+                        subtitle = "Then AutoSwitch checks where you are and applies your home or away switches.",
+                        actions = settings.wakeActions,
+                        warning = null,
+                        onChange = { t, m -> change { it.copy(wakeActions = it.wakeActions + (t to m)) } },
+                        onRun = {
+                            scope.launch {
+                                val r = Actions.run(settings.wakeActions)
+                                Store.log("Test: wake-up switches", Actions.summarize(r), r.all { it.ok })
+                                toast(Actions.summarize(r))
+                            }
+                        },
+                    )
+                }
+            }
+
             item { ActivityCard(log, onClear = { Store.clearLog() }) }
 
             item {
@@ -404,10 +461,14 @@ private fun SwitchRow(icon: ImageVector, title: String, subtitle: String, checke
 // ---------------------------------------------------------------- status
 
 @Composable
-private fun StatusCard(settings: Settings, state: StateInfo, onToggle: (Boolean) -> Unit) {
+private fun StatusCard(settings: Settings, state: StateInfo, sleeping: Boolean, onToggle: (Boolean) -> Unit) {
     val on = settings.enabled
     val (icon, headline, body) = when {
         !on -> Triple(Icons.Rounded.PauseCircle, "Paused", "Nothing will switch until you turn AutoSwitch on.")
+        sleeping -> Triple(
+            Icons.Rounded.Bedtime, "Sleeping",
+            "Fully stopped until ${formatTime(settings.sleepEndMin)}. Nothing of AutoSwitch runs overnight.",
+        )
         settings.ssids.isEmpty() && !settings.locationEnabled ->
             Triple(Icons.Rounded.HourglassEmpty, "Almost ready", "Add your Wi-Fi network below.")
         state.presence == Presence.HOME ->
@@ -790,6 +851,93 @@ private fun PlaceDialog(lat: Double?, lng: Double?, onDismiss: () -> Unit, onSav
 
 private val DELAYS = listOf(5, 10, 20, 30, 45, 60, 90, 120, 180, 300)
 
+// ---------------------------------------------------------------- sleep time
+
+@Composable
+private fun SleepCard(
+    settings: Settings,
+    onEnabled: (Boolean) -> Unit,
+    onStart: (Int) -> Unit,
+    onEnd: (Int) -> Unit,
+) {
+    var picking by remember { mutableStateOf<String?>(null) }
+    SectionCard {
+        SwitchRow(
+            Icons.Rounded.Bedtime, "Sleep time",
+            "Every night AutoSwitch stops completely: no watcher, no location, no Wi-Fi wake-ups. " +
+                "One alarm in the morning starts it again.",
+            settings.sleepEnabled, onEnabled,
+        )
+        AnimatedVisibility(settings.sleepEnabled) {
+            Column(Modifier.padding(start = 56.dp, end = 24.dp, bottom = 8.dp)) {
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { picking = "start" }) { Text("From ${formatTime(settings.sleepStartMin)}") }
+                    OutlinedButton(onClick = { picking = "end" }) { Text("To ${formatTime(settings.sleepEndMin)}") }
+                }
+                val minutes = Math.floorMod(settings.sleepEndMin - settings.sleepStartMin, 24 * 60)
+                Text(
+                    if (minutes == 0) "Pick different start and end times."
+                    else "${formatDuration(minutes)} every night with no battery use from AutoSwitch.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+    when (picking) {
+        "start" -> TimeDialog("Sleep time starts", settings.sleepStartMin, { picking = null }) {
+            onStart(it)
+            picking = null
+        }
+        "end" -> TimeDialog("Sleep time ends", settings.sleepEndMin, { picking = null }) {
+            onEnd(it)
+            picking = null
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TimeDialog(title: String, minutes: Int, onCancel: () -> Unit, onPick: (Int) -> Unit) {
+    val ctx = LocalContext.current
+    val state = rememberTimePickerState(
+        initialHour = minutes / 60,
+        initialMinute = minutes % 60,
+        is24Hour = android.text.format.DateFormat.is24HourFormat(ctx),
+    )
+    // Same layout as the Material 3 time picker dialog.
+    Dialog(onDismissRequest = onCancel, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(
+            shape = MaterialTheme.shapes.extraLarge,
+            tonalElevation = 6.dp,
+            modifier = Modifier.width(IntrinsicSize.Min).height(IntrinsicSize.Min),
+        ) {
+            Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    title,
+                    Modifier.fillMaxWidth().padding(bottom = 20.dp),
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                TimePicker(state = state)
+                Row(Modifier.fillMaxWidth().height(40.dp), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onCancel) { Text("Cancel") }
+                    TextButton(onClick = { onPick(state.hour * 60 + state.minute) }) { Text("OK") }
+                }
+            }
+        }
+    }
+}
+
+private fun formatTime(minutes: Int): String =
+    LocalTime.of(minutes / 60, minutes % 60).format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
+
+private fun formatDuration(minutes: Int) = when {
+    minutes % 60 == 0 -> "${minutes / 60} h"
+    minutes < 60 -> "$minutes min"
+    else -> "${minutes / 60} h ${minutes % 60} min"
+}
+
 private fun formatDelay(sec: Int) = when {
     sec == 0 -> "no time"
     sec < 60 -> "$sec s"
@@ -920,6 +1068,11 @@ private fun MoreCard(notify: Boolean, onNotify: (Boolean) -> Unit) {
                 "Home: a small watcher waits for your Wi-Fi to drop. It has no timers and doesn't poll, " +
                     "so it uses no CPU until the connection changes. Android requires it to show a notification, " +
                     "which you can hide by long-pressing it.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                "Sleep time (optional): nothing runs and nothing is registered. The only thing left is one alarm at each end.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

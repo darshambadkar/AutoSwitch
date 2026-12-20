@@ -42,7 +42,7 @@ class WifiReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val ctx = context.applicationContext
         val s = Store.settings.value
-        if (!s.enabled || s.ssids.isEmpty()) return
+        if (!s.enabled || s.ssids.isEmpty() || Store.sleepActive.value) return
         work {
             val snap = WifiHelper.snapshot(ctx)
             val trusted = snap.known.firstOrNull { s.isTrusted(it) }
@@ -70,7 +70,7 @@ class GeofenceReceiver : BroadcastReceiver() {
         }
         if (event.geofenceTransition != Geofence.GEOFENCE_TRANSITION_EXIT) return
         val s = Store.settings.value
-        if (!s.enabled || !s.locationEnabled) return
+        if (!s.enabled || !s.locationEnabled || Store.sleepActive.value) return
         work {
             // Location can drift indoors. If you're still on your Wi-Fi you haven't really left.
             val snap = WifiHelper.snapshot(ctx)
@@ -84,7 +84,16 @@ class GeofenceReceiver : BroadcastReceiver() {
     }
 }
 
-/** Listeners don't survive a reboot or an app update, so set them up again. */
+/** The one alarm AutoSwitch keeps: the start or end of sleep time. */
+class SleepReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val ctx = context.applicationContext
+        work { Engine.arm(ctx, fromUi = false) }
+    }
+}
+
+/** Listeners and alarms don't survive a reboot or an app update, and a clock or
+ *  time-zone change moves sleep time, so set everything up again. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val ctx = context.applicationContext
