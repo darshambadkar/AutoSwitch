@@ -1,0 +1,260 @@
+package dev.autoswitch
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.LocationManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
+import com.google.android.gms.location.Geofence
+import com.google.android.gms.location.GeofencingRequest
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
+import dev.autoswitch.ui.MainActivity
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.tasks.await
+
+object Perms {
+    private fun has(ctx: Context, p: String) = runCatching {
+        ContextCompat.checkSelfPermission(ctx, p) == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+
+    fun fineLocation(ctx: Context) = has(ctx, Manifest.permission.ACCESS_FINE_LOCATION)
+
+    fun backgroundLocation(ctx: Context) =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) has(ctx, Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        else fineLocation(ctx)
+
+    fun locationOn(ctx: Context) = runCatching {
+        LocationManagerCompat.isLocationEnabled(ctx.getSystemService(LocationManager::class.java))
+    }.getOrDefault(false)
+
+    fun notifications(ctx: Context) =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) has(ctx, Manifest.permission.POST_NOTIFICATIONS)
+        else true
+
+    fun batteryUnrestricted(ctx: Context) = runCatching {
+        ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
+    }.getOrDefault(false)
+}
+
+/** What Wi-Fi the phone is on right now. [ssids] holds null for a network whose name can't be read. */
+data class WifiSnapshot(val ssids: List<String?>) {
+    val connected get() = ssids.isNotEmpty()
+    val known get() = ssids.filterNotNull()
+    val hasUnknown get() = ssids.any { it == null }
+}
+
+object WifiHelper {
+
+    fun clean(raw: String?): String? {
+        if (raw.isNullOrBlank() || raw == WifiManager.UNKNOWN_SSID || raw == "<unknown ssid>") return null
+        return raw.removeSurrounding("\"")
+    }
+
+    fun wifiRequest(): NetworkRequest = NetworkRequest.Builder()
+        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+        .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        .build()
+
+    @Suppress("DEPRECATION")
+    fun legacySsid(ctx: Context): String? =
+        runCatching { clean(ctx.applicationContext.getSystemService(WifiManager::class.java).connectionInfo?.ssid) }
+            .getOrNull()
+
+    fun ssidFrom(caps: NetworkCapabilities?): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return clean((caps?.transportInfo as? WifiInfo)?.ssid)
+    }
+
+    /** Takes a short look at the connected Wi-Fi networks and their names. */
+    suspend fun snapshot(ctx: Context): WifiSnapshot {
+        val cm: ConnectivityManager = ctx.getSystemService(ConnectivityManager::class.java)
+            ?: return WifiSnapshot(emptyList())
+        val found = LinkedHashMap<Network, String?>()
+        val cb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                override fun onAvailable(network: Network) { synchronized(found) { found.putIfAbsent(network, null) } }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    synchronized(found) { found[network] = ssidFrom(caps) ?: found[network] }
+                }
+            }
+        } else {
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { synchronized(found) { found.putIfAbsent(network, null) } }
+            }
+        }
+        try {
+            cm.registerNetworkCallback(wifiRequest(), cb, Handler(Looper.getMainLooper()))
+            delay(600)
+        } catch (_: Throwable) {
+        } finally {
+            runCatching { cm.unregisterNetworkCallback(cb) }
+        }
+        val legacy = legacySsid(ctx)
+        val list = synchronized(found) { found.values.toMutableList() }
+        if (legacy != null && legacy !in list) {
+            val i = list.indexOf(null)
+            if (i >= 0) list[i] = legacy else if (list.isEmpty()) list += legacy
+        }
+        return WifiSnapshot(list)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun nearby(ctx: Context): List<String> = runCatching {
+        @Suppress("DEPRECATION")
+        ctx.applicationContext.getSystemService(WifiManager::class.java).scanResults
+            .sortedByDescending { it.level }
+            .mapNotNull { clean(it.SSID) }
+            .distinct()
+    }.getOrDefault(emptyList())
+}
+
+/** Asks Android to wake [WifiReceiver] whenever a Wi-Fi network connects. Nothing runs in between. */
+object WifiWake {
+    private fun intent(ctx: Context) = PendingIntent.getBroadcast(
+        ctx, 1, Intent(ctx, WifiReceiver::class.java),
+        PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0),
+    )
+
+    fun register(ctx: Context) {
+        runCatching {
+            ctx.getSystemService(ConnectivityManager::class.java)
+                .registerNetworkCallback(WifiHelper.wifiRequest(), intent(ctx))
+        }.onFailure { Store.log("Couldn't listen for Wi-Fi", it.message ?: "", ok = false) }
+    }
+
+    fun unregister(ctx: Context) {
+        runCatching { ctx.getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(intent(ctx)) }
+    }
+}
+
+/** Geofence around your place, handled by Google Play services' low-power location. */
+object Geo {
+    private const val FENCE_ID = "place"
+
+    private fun intent(ctx: Context) = PendingIntent.getBroadcast(
+        ctx, 2, Intent(ctx, GeofenceReceiver::class.java),
+        PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0),
+    )
+
+    @SuppressLint("MissingPermission")
+    suspend fun add(ctx: Context, s: Settings): Boolean {
+        val lat = s.lat ?: return false
+        val lng = s.lng ?: return false
+        if (!Perms.fineLocation(ctx) || !Perms.backgroundLocation(ctx)) return false
+        val fence = Geofence.Builder()
+            .setRequestId(FENCE_ID)
+            .setCircularRegion(lat, lng, s.radiusM.toFloat())
+            .setExpirationDuration(Geofence.NEVER_EXPIRE)
+            .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_EXIT)
+            // A relaxed 5-minute delivery window lets Play services check location rarely
+            // and batch the work with other apps, which is the cheapest setting it offers.
+            .setNotificationResponsiveness(300_000)
+            .build()
+        val req = GeofencingRequest.Builder()
+            .setInitialTrigger(0)
+            .addGeofence(fence)
+            .build()
+        return runCatching {
+            LocationServices.getGeofencingClient(ctx).addGeofences(req, intent(ctx)).await()
+            true
+        }.getOrElse {
+            Store.log("Couldn't set up the place", it.message ?: "", ok = false)
+            false
+        }
+    }
+
+    suspend fun remove(ctx: Context) {
+        runCatching { LocationServices.getGeofencingClient(ctx).removeGeofences(intent(ctx)).await() }
+    }
+
+    @SuppressLint("MissingPermission")
+    suspend fun currentLocation(ctx: Context): Pair<Double, Double>? = runCatching {
+        val client = LocationServices.getFusedLocationProviderClient(ctx)
+        val loc = client.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, CancellationTokenSource().token).await()
+            ?: client.lastLocation.await()
+        loc?.let { it.latitude to it.longitude }
+    }.getOrNull()
+}
+
+object Notifications {
+    const val CH_WATCHER = "watcher"
+    const val CH_EVENTS = "events"
+    const val ID_WATCHER = 1
+    const val ID_LEAVE = 10
+    const val ID_RETURN = 11
+    const val ID_PROBLEM = 12
+
+    fun createChannels(ctx: Context) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CH_WATCHER, "Wi-Fi watcher", NotificationManager.IMPORTANCE_MIN).apply {
+                description = "Shown while AutoSwitch waits for you to leave your Wi-Fi. You can hide it."
+                setShowBadge(false)
+            },
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CH_EVENTS, "Switches", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Tells you what AutoSwitch turned on or off."
+                setShowBadge(false)
+            },
+        )
+    }
+
+    fun openApp(ctx: Context): PendingIntent = PendingIntent.getActivity(
+        ctx, 0, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    fun watcher(ctx: Context, text: String) =
+        NotificationCompat.Builder(ctx, CH_WATCHER)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle("Watching your Wi-Fi")
+            .setContentText(text)
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setContentIntent(openApp(ctx))
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
+            .build()
+
+    @SuppressLint("MissingPermission")
+    fun post(ctx: Context, id: Int, title: String, text: String, action: PendingIntent? = null) {
+        if (!Perms.notifications(ctx)) return
+        val n = NotificationCompat.Builder(ctx, CH_EVENTS)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setSilent(true)
+            .setAutoCancel(true)
+            .setContentIntent(action ?: openApp(ctx))
+            .build()
+        runCatching { NotificationManagerCompat.from(ctx).notify(id, n) }
+    }
+
+    fun cancel(ctx: Context, id: Int) = NotificationManagerCompat.from(ctx).cancel(id)
+}

@@ -1,0 +1,934 @@
+package dev.autoswitch.ui
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings as SystemSettings
+import android.text.format.DateUtils
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.DirectionsWalk
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.HourglassEmpty
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.PauseCircle
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SignalCellularAlt
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberTopAppBarState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.autoswitch.Actions
+import dev.autoswitch.Engine
+import dev.autoswitch.Geo
+import dev.autoswitch.LogEntry
+import dev.autoswitch.Mode
+import dev.autoswitch.Perms
+import dev.autoswitch.Presence
+import dev.autoswitch.Settings
+import dev.autoswitch.Shell
+import dev.autoswitch.ShizukuStatus
+import dev.autoswitch.StateInfo
+import dev.autoswitch.Store
+import dev.autoswitch.Toggle
+import dev.autoswitch.WifiHelper
+import kotlinx.coroutines.launch
+import rikka.shizuku.Shizuku
+import java.util.Locale
+
+private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+
+private data class Checks(
+    val shizuku: ShizukuStatus,
+    val fine: Boolean,
+    val background: Boolean,
+    val locationOn: Boolean,
+    val battery: Boolean,
+    val notifications: Boolean,
+) {
+    companion object {
+        fun read(ctx: Context) = Checks(
+            shizuku = Shell.status(),
+            fine = Perms.fineLocation(ctx),
+            background = Perms.backgroundLocation(ctx),
+            locationOn = Perms.locationOn(ctx),
+            battery = Perms.batteryUnrestricted(ctx),
+            notifications = Perms.notifications(ctx),
+        )
+    }
+
+    val pending get() = listOf(
+        shizuku == ShizukuStatus.READY, fine, background, locationOn, battery, notifications,
+    ).count { !it }
+}
+
+private fun Toggle.icon(): ImageVector = when (this) {
+    Toggle.MOBILE_DATA -> Icons.Rounded.SignalCellularAlt
+    Toggle.BLUETOOTH -> Icons.Rounded.Bluetooth
+    Toggle.WIFI -> Icons.Rounded.Wifi
+    Toggle.BATTERY_SAVER -> Icons.Rounded.BatterySaver
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainScreen(tick: Int) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val settings by Store.settings.collectAsStateWithLifecycle()
+    val state by Store.state.collectAsStateWithLifecycle()
+    val log by Store.log.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+
+    var localTick by remember { mutableIntStateOf(0) }
+    val checks = remember(tick, localTick) { Checks.read(ctx) }
+    var currentSsid by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(tick, localTick) { currentSsid = WifiHelper.snapshot(ctx).known.firstOrNull() }
+
+    fun rearm() {
+        scope.launch { Engine.arm(ctx.applicationContext, fromUi = true) }
+    }
+
+    fun change(rearm: Boolean = false, f: (Settings) -> Settings) {
+        Store.update(f)
+        if (rearm) rearm()
+    }
+
+    fun toast(msg: String) {
+        scope.launch { snackbar.showSnackbar(msg) }
+    }
+
+    val refreshAndArm: (Any?) -> Unit = {
+        localTick++
+        rearm()
+    }
+    val fineLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions(), refreshAndArm)
+    val bgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), refreshAndArm)
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { localTick++ }
+    val settingsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult(), refreshAndArm)
+
+    val requestFine = {
+        fineLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+    }
+
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
+
+    Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        topBar = {
+            LargeTopAppBar(title = { Text("AutoSwitch") }, scrollBehavior = scrollBehavior)
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+    ) { padding ->
+        LazyColumn(
+            contentPadding = PaddingValues(
+                start = 16.dp, end = 16.dp,
+                top = padding.calculateTopPadding() + 4.dp,
+                bottom = padding.calculateBottomPadding() + 32.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                StatusCard(settings, state) { on ->
+                    if (on) Store.setPresence(Presence.UNKNOWN, "")
+                    change(rearm = true) { it.copy(enabled = on) }
+                }
+            }
+
+            if (checks.pending > 0) {
+                item {
+                    SetupCard(
+                        checks = checks,
+                        onShizuku = {
+                            when (checks.shizuku) {
+                                ShizukuStatus.NOT_RUNNING -> {
+                                    val launch = ctx.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
+                                    if (launch != null) ctx.startActivity(launch)
+                                    else toast("Shizuku isn't installed")
+                                }
+                                ShizukuStatus.NO_PERMISSION -> runCatching { Shizuku.requestPermission(7) }
+                                ShizukuStatus.READY -> Unit
+                            }
+                        },
+                        onFine = requestFine,
+                        onBackground = {
+                            if (!checks.fine) requestFine()
+                            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                bgLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                            }
+                        },
+                        onLocationOn = {
+                            settingsLauncher.launch(Intent(SystemSettings.ACTION_LOCATION_SOURCE_SETTINGS))
+                        },
+                        onBattery = {
+                            @SuppressLint("BatteryLife")
+                            val i = Intent(SystemSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                                .setData(Uri.parse("package:${ctx.packageName}"))
+                            runCatching { settingsLauncher.launch(i) }
+                        },
+                        onNotifications = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        },
+                    )
+                }
+            }
+
+            item {
+                NetworksCard(
+                    settings = settings,
+                    currentSsid = currentSsid,
+                    canSeeNames = checks.fine && checks.locationOn,
+                    onAdd = { ssid ->
+                        val name = ssid.trim()
+                        if (name.isNotEmpty() && name !in settings.ssids) {
+                            change(rearm = true) { it.copy(ssids = it.ssids + name) }
+                        }
+                    },
+                    onRemove = { ssid -> change(rearm = true) { it.copy(ssids = it.ssids - ssid) } },
+                    onNeedLocation = requestFine,
+                )
+            }
+
+            item {
+                TriggersCard(
+                    settings = settings,
+                    onWifiLeave = { on -> change(rearm = true) { it.copy(wifiLeaveEnabled = on) } },
+                    onDelay = { sec -> change { it.copy(leaveDelaySec = sec) } },
+                    onLocation = { on ->
+                        change(rearm = true) { it.copy(locationEnabled = on) }
+                        if (on && !checks.fine) requestFine()
+                    },
+                    onRadius = { r -> change(rearm = true) { it.copy(radiusM = r) } },
+                    onPlace = { lat, lng -> change(rearm = true) { it.copy(lat = lat, lng = lng) } },
+                    onUseCurrent = { done ->
+                        if (!checks.fine) {
+                            requestFine()
+                            done()
+                        } else {
+                            scope.launch {
+                                val here = Geo.currentLocation(ctx)
+                                if (here == null) toast("Couldn't get your location. Is Location on?")
+                                else change(rearm = true) { it.copy(lat = here.first, lng = here.second) }
+                                done()
+                            }
+                        }
+                    },
+                    onOpenMap = { lat, lng ->
+                        val uri = Uri.parse("geo:$lat,$lng?q=$lat,$lng(Your place)")
+                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                            .onFailure { toast("No maps app found") }
+                    },
+                )
+            }
+
+            item {
+                ActionsCard(
+                    title = "When I leave",
+                    subtitle = "Your Wi-Fi or your place, whichever happens first.",
+                    actions = settings.leaveActions,
+                    warning = if (settings.leaveActions[Toggle.WIFI] == Mode.OFF)
+                        "With Wi-Fi off, AutoSwitch can't see you get back home until you turn Wi-Fi on again." else null,
+                    onChange = { t, m -> change { it.copy(leaveActions = it.leaveActions + (t to m)) } },
+                    onRun = {
+                        scope.launch {
+                            val r = Actions.run(settings.leaveActions)
+                            Store.log("Test: leave switches", Actions.summarize(r), r.all { it.ok })
+                            toast(Actions.summarize(r))
+                        }
+                    },
+                )
+            }
+
+            item {
+                ActionsCard(
+                    title = "When I'm back on my Wi-Fi",
+                    subtitle = "Only reconnecting to your Wi-Fi counts, not entering the place.",
+                    actions = settings.returnActions,
+                    warning = if (settings.returnActions[Toggle.WIFI] == Mode.OFF)
+                        "Turning Wi-Fi off when you get home would count as leaving straight away." else null,
+                    onChange = { t, m -> change { it.copy(returnActions = it.returnActions + (t to m)) } },
+                    onRun = {
+                        scope.launch {
+                            val r = Actions.run(settings.returnActions)
+                            Store.log("Test: back-home switches", Actions.summarize(r), r.all { it.ok })
+                            toast(Actions.summarize(r))
+                        }
+                    },
+                )
+            }
+
+            item { ActivityCard(log, onClear = { Store.clearLog() }) }
+
+            item {
+                MoreCard(
+                    notify = settings.notifyOnRun,
+                    onNotify = { on ->
+                        change { it.copy(notifyOnRun = on) }
+                        if (on && !checks.notifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- building blocks
+
+@Composable
+private fun SectionCard(content: @Composable () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    ) {
+        Column(Modifier.padding(vertical = 8.dp)) { content() }
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String, subtitle: String? = null, action: (@Composable () -> Unit)? = null) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            if (subtitle != null) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        action?.invoke()
+    }
+}
+
+private val clearListItem @Composable get() = ListItemDefaults.colors(containerColor = Color.Transparent)
+
+@Composable
+private fun SwitchRow(icon: ImageVector, title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    ListItem(
+        modifier = Modifier.clickable { onChange(!checked) },
+        colors = clearListItem,
+        leadingContent = { Icon(icon, null) },
+        headlineContent = { Text(title) },
+        supportingContent = { Text(subtitle) },
+        trailingContent = { Switch(checked = checked, onCheckedChange = onChange) },
+    )
+}
+
+// ---------------------------------------------------------------- status
+
+@Composable
+private fun StatusCard(settings: Settings, state: StateInfo, onToggle: (Boolean) -> Unit) {
+    val on = settings.enabled
+    val (icon, headline, body) = when {
+        !on -> Triple(Icons.Rounded.PauseCircle, "Paused", "Nothing will switch until you turn AutoSwitch on.")
+        settings.ssids.isEmpty() && !settings.locationEnabled ->
+            Triple(Icons.Rounded.HourglassEmpty, "Almost ready", "Add your Wi-Fi network below.")
+        state.presence == Presence.HOME ->
+            Triple(Icons.Rounded.Home, "Home", "On ${state.detail}. Switches when you leave.")
+        state.presence == Presence.AWAY ->
+            Triple(
+                Icons.AutoMirrored.Rounded.DirectionsWalk, "Away",
+                (if (state.detail.startsWith("Left")) "${state.detail} ${timeAgo(state.since)}." else "${state.detail}.") +
+                    " Switches back when you reconnect to your Wi-Fi.",
+            )
+        else -> Triple(Icons.Rounded.HourglassEmpty, "Waiting", "Connect to one of your Wi-Fi networks to start.")
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (on) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = if (on) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+        ),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(icon, null, Modifier.size(40.dp))
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text(headline, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                Text(body, style = MaterialTheme.typography.bodyMedium)
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(checked = on, onCheckedChange = onToggle)
+        }
+    }
+}
+
+private fun timeAgo(t: Long): String =
+    if (t <= 0) "" else DateUtils.getRelativeTimeSpanString(t, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
+        .replaceFirstChar { it.lowercase(Locale.getDefault()) }
+
+// ---------------------------------------------------------------- setup
+
+@Composable
+private fun SetupCard(
+    checks: Checks,
+    onShizuku: () -> Unit,
+    onFine: () -> Unit,
+    onBackground: () -> Unit,
+    onLocationOn: () -> Unit,
+    onBattery: () -> Unit,
+    onNotifications: () -> Unit,
+) {
+    SectionCard {
+        SectionHeader("Finish setting up", "${checks.pending} left. AutoSwitch needs these to work in the background.")
+        SetupRow(
+            done = checks.shizuku == ShizukuStatus.READY,
+            icon = Icons.Rounded.AdminPanelSettings,
+            title = when (checks.shizuku) {
+                ShizukuStatus.NOT_RUNNING -> "Start Shizuku"
+                else -> "Allow Shizuku access"
+            },
+            body = "Switches mobile data and Bluetooth for you.",
+            button = if (checks.shizuku == ShizukuStatus.NOT_RUNNING) "Open" else "Allow",
+            onClick = onShizuku,
+        )
+        SetupRow(checks.fine, Icons.Rounded.LocationOn, "Allow location", "Android only shares Wi-Fi names with apps that have it.", "Allow", onFine)
+        SetupRow(
+            checks.background, Icons.Rounded.LocationOn, "Allow location all the time",
+            "Lets it read the Wi-Fi name and notice leaving your place while the app is closed. Pick \"Allow all the time\".",
+            "Allow", onBackground,
+        )
+        SetupRow(checks.locationOn, Icons.Rounded.MyLocation, "Turn Location on", "Wi-Fi names and places are hidden while it's off.", "Settings", onLocationOn)
+        SetupRow(
+            checks.battery, Icons.Rounded.BatterySaver, "Set battery use to Unrestricted",
+            "Lets Android restart the Wi-Fi watcher in the background. It costs nothing because AutoSwitch sleeps until Wi-Fi changes.",
+            "Allow", onBattery,
+        )
+        SetupRow(checks.notifications, Icons.Rounded.Notifications, "Allow notifications (optional)", "To tell you when it switches something.", "Allow", onNotifications)
+    }
+}
+
+@Composable
+private fun SetupRow(done: Boolean, icon: ImageVector, title: String, body: String, button: String, onClick: () -> Unit) {
+    if (done) return
+    ListItem(
+        colors = clearListItem,
+        leadingContent = { Icon(icon, null, tint = MaterialTheme.colorScheme.primary) },
+        headlineContent = { Text(title) },
+        supportingContent = { Text(body) },
+        trailingContent = { FilledTonalButton(onClick = onClick) { Text(button) } },
+    )
+}
+
+// ---------------------------------------------------------------- networks
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Composable
+private fun NetworksCard(
+    settings: Settings,
+    currentSsid: String?,
+    canSeeNames: Boolean,
+    onAdd: (String) -> Unit,
+    onRemove: (String) -> Unit,
+    onNeedLocation: () -> Unit,
+) {
+    var showDialog by remember { mutableStateOf(false) }
+    SectionCard {
+        SectionHeader(
+            "Your Wi-Fi networks",
+            "Leaving all of them counts as leaving. Connecting to any of them counts as being back.",
+        )
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+            if (settings.ssids.isEmpty()) {
+                Text(
+                    "No networks yet.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    settings.ssids.forEach { ssid ->
+                        InputChip(
+                            selected = ssid == currentSsid,
+                            onClick = { },
+                            label = { Text(ssid, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            leadingIcon = { Icon(Icons.Rounded.Wifi, null, Modifier.size(18.dp)) },
+                            trailingIcon = {
+                                Icon(
+                                    Icons.Rounded.Close, "Remove $ssid",
+                                    Modifier.size(18.dp).clickable { onRemove(ssid) },
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.size(8.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (currentSsid != null && currentSsid !in settings.ssids) {
+                    FilledTonalButton(onClick = { onAdd(currentSsid) }) {
+                        Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Add $currentSsid", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                OutlinedButton(onClick = { showDialog = true }) {
+                    Text(if (settings.ssids.isEmpty() && currentSsid == null) "Add a network" else "Add another")
+                }
+            }
+            if (!canSeeNames) {
+                Text(
+                    "Allow location and turn it on to see the current Wi-Fi name",
+                    Modifier.padding(top = 12.dp).clickable(onClick = onNeedLocation),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+    }
+    if (showDialog) {
+        AddNetworkDialog(
+            existing = settings.ssids,
+            onDismiss = { showDialog = false },
+            onAdd = {
+                onAdd(it)
+                showDialog = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun AddNetworkDialog(existing: List<String>, onDismiss: () -> Unit, onAdd: (String) -> Unit) {
+    val ctx = LocalContext.current
+    var name by remember { mutableStateOf("") }
+    val nearby = remember { WifiHelper.nearby(ctx).filter { it !in existing }.take(12) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Rounded.Wifi, null) },
+        title = { Text("Add a Wi-Fi network") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Network name (exactly as shown)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (nearby.isNotEmpty()) {
+                    Spacer(Modifier.size(12.dp))
+                    Text("Nearby", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    nearby.forEach { ssid ->
+                        ListItem(
+                            modifier = Modifier.clickable { onAdd(ssid) },
+                            colors = clearListItem,
+                            leadingContent = { Icon(Icons.Rounded.Wifi, null) },
+                            headlineContent = { Text(ssid) },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onAdd(name) }, enabled = name.isNotBlank()) { Text("Add") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+// ---------------------------------------------------------------- triggers
+
+@Composable
+private fun TriggersCard(
+    settings: Settings,
+    onWifiLeave: (Boolean) -> Unit,
+    onDelay: (Int) -> Unit,
+    onLocation: (Boolean) -> Unit,
+    onRadius: (Int) -> Unit,
+    onPlace: (Double, Double) -> Unit,
+    onUseCurrent: (done: () -> Unit) -> Unit,
+    onOpenMap: (Double, Double) -> Unit,
+) {
+    SectionCard {
+        SectionHeader("What counts as leaving")
+        SwitchRow(
+            Icons.Rounded.WifiOff, "Leaving my Wi-Fi", "When you disconnect from all of your networks. Uses no extra battery.",
+            settings.wifiLeaveEnabled, onWifiLeave,
+        )
+        AnimatedVisibility(settings.wifiLeaveEnabled) {
+            var index by remember(settings.leaveDelaySec) {
+                mutableFloatStateOf(DELAYS.indices.minBy { kotlin.math.abs(DELAYS[it] - settings.leaveDelaySec) }.toFloat())
+            }
+            Column(Modifier.padding(start = 56.dp, end = 24.dp)) {
+                Text(
+                    "Wait ${formatDelay(DELAYS[index.toInt()])} before switching",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Slider(
+                    value = index,
+                    onValueChange = { index = it },
+                    onValueChangeFinished = { onDelay(DELAYS[index.toInt()]) },
+                    valueRange = 0f..(DELAYS.size - 1).toFloat(),
+                    steps = DELAYS.size - 2,
+                )
+                Text(
+                    "A short drop in signal won't switch anything if the Wi-Fi comes back in time.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 16.dp))
+
+        SwitchRow(
+            Icons.Rounded.LocationOn, "Leaving a place",
+            "When you move outside a circle around a place. Uses a little battery while you're home, none while you're away.",
+            settings.locationEnabled, onLocation,
+        )
+        AnimatedVisibility(settings.locationEnabled) {
+            var radius by remember(settings.radiusM) { mutableFloatStateOf(settings.radiusM.toFloat()) }
+            var locating by remember { mutableStateOf(false) }
+            var editing by remember { mutableStateOf(false) }
+            Column(Modifier.padding(start = 56.dp, end = 24.dp)) {
+                if (settings.hasPlace) {
+                    Text(
+                        String.format(Locale.US, "%.5f, %.5f", settings.lat, settings.lng),
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                } else {
+                    Text(
+                        "No place set yet. Go there and tap \"Use my location\".",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.size(8.dp))
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = {
+                            locating = true
+                            onUseCurrent { locating = false }
+                        },
+                        enabled = !locating,
+                    ) {
+                        if (locating) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        else Icon(Icons.Rounded.MyLocation, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Use my location")
+                    }
+                    OutlinedButton(onClick = { editing = true }) {
+                        Icon(Icons.Rounded.Edit, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Type it")
+                    }
+                    if (settings.hasPlace) {
+                        OutlinedButton(onClick = { onOpenMap(settings.lat!!, settings.lng!!) }) {
+                            Icon(Icons.Rounded.Map, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Map")
+                        }
+                    }
+                }
+                Spacer(Modifier.size(8.dp))
+                Text("Circle size: ${formatDistance(radius.toInt())}", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = radius,
+                    onValueChange = { radius = it },
+                    onValueChangeFinished = { onRadius((radius / 50).toInt() * 50) },
+                    valueRange = 100f..2000f,
+                )
+                Text(
+                    "Bigger circles are more reliable. Below about 150 m, location drift can cause false alarms.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (editing) {
+                PlaceDialog(
+                    lat = settings.lat, lng = settings.lng,
+                    onDismiss = { editing = false },
+                    onSave = { la, ln ->
+                        onPlace(la, ln)
+                        editing = false
+                    },
+                )
+            }
+        }
+
+        Row(
+            Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Rounded.Info, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.width(12.dp))
+            Text(
+                "Coming back is detected only by reconnecting to your Wi-Fi, never by the place.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlaceDialog(lat: Double?, lng: Double?, onDismiss: () -> Unit, onSave: (Double, Double) -> Unit) {
+    var latText by remember { mutableStateOf(lat?.toString() ?: "") }
+    var lngText by remember { mutableStateOf(lng?.toString() ?: "") }
+    // Accept "12.34, 56.78" pasted into the first box too.
+    val pasted = latText.split(',').map { it.trim() }.takeIf { it.size == 2 }
+    val la = (pasted?.get(0) ?: latText).trim().toDoubleOrNull()
+    val ln = (pasted?.get(1) ?: lngText).trim().toDoubleOrNull()
+    val valid = la != null && ln != null && la in -90.0..90.0 && ln in -180.0..180.0
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Rounded.LocationOn, null) },
+        title = { Text("Set the place") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Tip: long-press a spot in Google Maps to copy its coordinates, then paste them here.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = latText, onValueChange = { latText = it },
+                    label = { Text("Latitude") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                )
+                OutlinedTextField(
+                    value = lngText, onValueChange = { lngText = it },
+                    label = { Text("Longitude") }, singleLine = true,
+                    enabled = pasted == null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSave(la!!, ln!!) }, enabled = valid) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+private val DELAYS = listOf(5, 10, 20, 30, 45, 60, 90, 120, 180, 300)
+
+private fun formatDelay(sec: Int) = when {
+    sec == 0 -> "no time"
+    sec < 60 -> "$sec s"
+    sec % 60 == 0 -> "${sec / 60} min"
+    else -> "${sec / 60} min ${sec % 60} s"
+}
+
+private fun formatDistance(m: Int) =
+    if (m < 1000) "${(m / 50) * 50} m" else String.format(Locale.US, "%.1f km", m / 1000.0)
+
+// ---------------------------------------------------------------- actions
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ActionsCard(
+    title: String,
+    subtitle: String,
+    actions: Map<Toggle, Mode>,
+    warning: String?,
+    onChange: (Toggle, Mode) -> Unit,
+    onRun: () -> Unit,
+) {
+    SectionCard {
+        SectionHeader(title, subtitle) {
+            TextButton(onClick = onRun) {
+                Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Test")
+            }
+        }
+        Toggle.entries.forEach { t ->
+            val mode = actions[t] ?: Mode.SKIP
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(t.icon(), null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(16.dp))
+                Text(t.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                Spacer(Modifier.width(8.dp))
+                val options = listOf(Mode.ON to "On", Mode.OFF to "Off", Mode.SKIP to "Skip")
+                SingleChoiceSegmentedButtonRow(Modifier.width(174.dp)) {
+                    options.forEachIndexed { i, (m, label) ->
+                        SegmentedButton(
+                            selected = mode == m,
+                            onClick = { onChange(t, m) },
+                            shape = SegmentedButtonDefaults.itemShape(i, options.size),
+                            icon = {},
+                        ) { Text(label) }
+                    }
+                }
+            }
+        }
+        if (warning != null) {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.WarningAmber, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(12.dp))
+                Text(warning, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- activity
+
+@Composable
+private fun ActivityCard(log: List<LogEntry>, onClear: () -> Unit) {
+    val ctx = LocalContext.current
+    var expanded by remember { mutableStateOf(false) }
+    SectionCard {
+        SectionHeader("Activity") {
+            if (log.isNotEmpty()) TextButton(onClick = onClear) { Text("Clear") }
+        }
+        if (log.isEmpty()) {
+            Text(
+                "Nothing yet. Switches and problems show up here.",
+                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        val shown = if (expanded) log else log.take(5)
+        shown.forEach { e ->
+            ListItem(
+                colors = clearListItem,
+                leadingContent = {
+                    Icon(
+                        if (e.ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline, null,
+                        tint = if (e.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                    )
+                },
+                overlineContent = {
+                    Text(
+                        DateUtils.formatDateTime(
+                            ctx, e.time,
+                            DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH or DateUtils.FORMAT_NO_YEAR,
+                        ),
+                    )
+                },
+                headlineContent = { Text(e.title) },
+                supportingContent = if (e.detail.isNotBlank()) ({ Text(e.detail) }) else null,
+            )
+        }
+        if (log.size > 5) {
+            TextButton(onClick = { expanded = !expanded }, modifier = Modifier.padding(horizontal = 8.dp)) {
+                Text(if (expanded) "Show less" else "Show all ${log.size}")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- more
+
+@Composable
+private fun MoreCard(notify: Boolean, onNotify: (Boolean) -> Unit) {
+    SectionCard {
+        SwitchRow(Icons.Rounded.Notifications, "Tell me when it switches", "A quiet notification, no sound.", notify, onNotify)
+        HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 16.dp))
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("How it saves battery", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Away: nothing of AutoSwitch runs, and it does no location or Wi-Fi scanning. " +
+                    "Android wakes it for a moment only when a Wi-Fi network connects.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                "Home: a small watcher waits for your Wi-Fi to drop. It has no timers and doesn't poll, " +
+                    "so it uses no CPU until the connection changes. Android requires it to show a notification, " +
+                    "which you can hide by long-pressing it.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                "Places (optional): Google Play services checks your location every few minutes, only while you're home. " +
+                    "Leaving your Wi-Fi alone uses no extra battery.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}

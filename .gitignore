@@ -1,0 +1,16 @@
+# Gradle / Android Studio
+.gradle/
+.kotlin/
+build/
+local.properties
+.idea/
+*.iml
+captures/
+
+# Outputs
+*.apk
+*.aab
+
+# Signing key: keep it safe, but out of git
+*.keystore
+*.jks

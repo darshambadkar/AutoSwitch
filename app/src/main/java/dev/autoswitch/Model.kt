@@ -1,0 +1,192 @@
+package dev.autoswitch
+
+import android.content.Context
+import android.content.SharedPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Things the app can switch. */
+enum class Toggle(val label: String) {
+    MOBILE_DATA("Mobile data"),
+    BLUETOOTH("Bluetooth"),
+    WIFI("Wi-Fi"),
+    BATTERY_SAVER("Battery saver"),
+}
+
+enum class Mode { ON, OFF, SKIP }
+
+/** Where the app thinks you are. */
+enum class Presence { UNKNOWN, HOME, AWAY }
+
+data class Settings(
+    val enabled: Boolean = false,
+    val ssids: List<String> = emptyList(),
+    val wifiLeaveEnabled: Boolean = true,
+    val leaveDelaySec: Int = 30,
+    val locationEnabled: Boolean = false,
+    val lat: Double? = null,
+    val lng: Double? = null,
+    val radiusM: Int = 200,
+    val leaveActions: Map<Toggle, Mode> = mapOf(Toggle.MOBILE_DATA to Mode.ON),
+    val returnActions: Map<Toggle, Mode> = mapOf(
+        Toggle.MOBILE_DATA to Mode.OFF,
+        Toggle.BLUETOOTH to Mode.OFF,
+    ),
+    val notifyOnRun: Boolean = true,
+) {
+    val hasPlace get() = lat != null && lng != null
+
+    /** The watcher service is only needed to notice a Wi-Fi disconnect. */
+    val needsWatcher get() = enabled && wifiLeaveEnabled && ssids.isNotEmpty()
+
+    fun isTrusted(ssid: String?): Boolean =
+        ssid != null && ssids.any { it == ssid }
+}
+
+data class StateInfo(
+    val presence: Presence = Presence.UNKNOWN,
+    val since: Long = 0L,
+    val detail: String = "",
+)
+
+data class LogEntry(val time: Long, val title: String, val detail: String, val ok: Boolean)
+
+/** Settings, presence state and the activity log, kept in SharedPreferences
+ *  so the receivers can read them synchronously after a cold start. */
+object Store {
+    private lateinit var prefs: SharedPreferences
+    private val _settings = MutableStateFlow(Settings())
+    private val _state = MutableStateFlow(StateInfo())
+    private val _log = MutableStateFlow<List<LogEntry>>(emptyList())
+
+    val settings: StateFlow<Settings> = _settings.asStateFlow()
+    val state: StateFlow<StateInfo> = _state.asStateFlow()
+    val log: StateFlow<List<LogEntry>> = _log.asStateFlow()
+
+    fun init(context: Context) {
+        if (::prefs.isInitialized) return
+        prefs = context.getSharedPreferences("autoswitch", Context.MODE_PRIVATE)
+        _settings.value = readSettings()
+        _state.value = StateInfo(
+            presence = runCatching { Presence.valueOf(prefs.getString("presence", null)!!) }
+                .getOrDefault(Presence.UNKNOWN),
+            since = prefs.getLong("presence_since", 0L),
+            detail = prefs.getString("presence_detail", "") ?: "",
+        )
+        _log.value = readLog()
+    }
+
+    /** Only for rendering the screen in screenshot tests. */
+    fun preview(settings: Settings, state: StateInfo, log: List<LogEntry>) {
+        _settings.value = settings
+        _state.value = state
+        _log.value = log
+    }
+
+    // ---------- settings ----------
+
+    @Synchronized
+    fun update(transform: (Settings) -> Settings): Settings {
+        val next = transform(_settings.value)
+        writeSettings(next)
+        _settings.value = next
+        return next
+    }
+
+    private fun readSettings(): Settings {
+        val d = Settings()
+        if (!prefs.contains("enabled")) return d
+        return Settings(
+            enabled = prefs.getBoolean("enabled", d.enabled),
+            ssids = prefs.getString("ssids", null)?.let { jsonList(it) } ?: d.ssids,
+            wifiLeaveEnabled = prefs.getBoolean("wifi_leave", d.wifiLeaveEnabled),
+            leaveDelaySec = prefs.getInt("leave_delay", d.leaveDelaySec).coerceAtLeast(5),
+            locationEnabled = prefs.getBoolean("loc_enabled", d.locationEnabled),
+            lat = prefs.getString("lat", null)?.toDoubleOrNull(),
+            lng = prefs.getString("lng", null)?.toDoubleOrNull(),
+            radiusM = prefs.getInt("radius", d.radiusM),
+            leaveActions = prefs.getString("leave_actions", null)?.let { decodeActions(it) } ?: d.leaveActions,
+            returnActions = prefs.getString("return_actions", null)?.let { decodeActions(it) } ?: d.returnActions,
+            notifyOnRun = prefs.getBoolean("notify", d.notifyOnRun),
+        )
+    }
+
+    private fun writeSettings(s: Settings) {
+        prefs.edit()
+            .putBoolean("enabled", s.enabled)
+            .putString("ssids", JSONArray(s.ssids).toString())
+            .putBoolean("wifi_leave", s.wifiLeaveEnabled)
+            .putInt("leave_delay", s.leaveDelaySec)
+            .putBoolean("loc_enabled", s.locationEnabled)
+            .putString("lat", s.lat?.toString())
+            .putString("lng", s.lng?.toString())
+            .putInt("radius", s.radiusM)
+            .putString("leave_actions", encodeActions(s.leaveActions))
+            .putString("return_actions", encodeActions(s.returnActions))
+            .putBoolean("notify", s.notifyOnRun)
+            .commit()
+    }
+
+    private fun encodeActions(a: Map<Toggle, Mode>) =
+        a.filterValues { it != Mode.SKIP }.entries.joinToString(",") { "${it.key.name}=${it.value.name}" }
+
+    private fun decodeActions(s: String): Map<Toggle, Mode> =
+        s.split(',').mapNotNull { part ->
+            val kv = part.split('=')
+            if (kv.size != 2) return@mapNotNull null
+            val t = runCatching { Toggle.valueOf(kv[0]) }.getOrNull() ?: return@mapNotNull null
+            val m = runCatching { Mode.valueOf(kv[1]) }.getOrNull() ?: return@mapNotNull null
+            t to m
+        }.toMap()
+
+    private fun jsonList(s: String): List<String> = runCatching {
+        val arr = JSONArray(s)
+        List(arr.length()) { arr.getString(it) }
+    }.getOrDefault(emptyList())
+
+    // ---------- presence ----------
+
+    @Synchronized
+    fun setPresence(p: Presence, detail: String) {
+        val info = StateInfo(p, System.currentTimeMillis(), detail)
+        prefs.edit()
+            .putString("presence", p.name)
+            .putLong("presence_since", info.since)
+            .putString("presence_detail", detail)
+            .commit()
+        _state.value = info
+    }
+
+    // ---------- activity log ----------
+
+    private const val LOG_LIMIT = 60
+
+    @Synchronized
+    fun log(title: String, detail: String = "", ok: Boolean = true) {
+        val entry = LogEntry(System.currentTimeMillis(), title, detail, ok)
+        val next = (listOf(entry) + _log.value).take(LOG_LIMIT)
+        val arr = JSONArray()
+        next.forEach {
+            arr.put(JSONObject().put("t", it.time).put("h", it.title).put("d", it.detail).put("ok", it.ok))
+        }
+        prefs.edit().putString("log", arr.toString()).commit()
+        _log.value = next
+    }
+
+    @Synchronized
+    fun clearLog() {
+        prefs.edit().remove("log").commit()
+        _log.value = emptyList()
+    }
+
+    private fun readLog(): List<LogEntry> = runCatching {
+        val arr = JSONArray(prefs.getString("log", "[]"))
+        List(arr.length()) {
+            val o = arr.getJSONObject(it)
+            LogEntry(o.getLong("t"), o.getString("h"), o.optString("d"), o.optBoolean("ok", true))
+        }
+    }.getOrDefault(emptyList())
+}
