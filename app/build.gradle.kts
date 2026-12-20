@@ -6,11 +6,11 @@ plugins {
 }
 
 android {
-    namespace = "com.dash.autoswitch"
+    namespace = "com.darsh.autoswitch"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.dash.autoswitch"
+        applicationId = "com.darsh.autoswitch"
         minSdk = 26
         targetSdk = 35
         versionCode = 4

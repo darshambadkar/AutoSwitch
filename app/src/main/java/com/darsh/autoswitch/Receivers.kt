@@ -1,4 +1,4 @@
-package com.dash.autoswitch
+package com.darsh.autoswitch
 
 import android.app.Application
 import android.content.BroadcastReceiver

@@ -1,4 +1,4 @@
-package com.dash.autoswitch
+package com.darsh.autoswitch
 
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.ActivityResultRegistry
@@ -8,8 +8,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.core.app.ActivityOptionsCompat
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.Paparazzi
-import com.dash.autoswitch.ui.AutoSwitchTheme
-import com.dash.autoswitch.ui.MainScreen
+import com.darsh.autoswitch.ui.AutoSwitchTheme
+import com.darsh.autoswitch.ui.MainScreen
 import org.junit.Rule
 import org.junit.Test
 

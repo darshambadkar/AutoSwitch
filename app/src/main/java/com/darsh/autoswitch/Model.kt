@@ -1,4 +1,4 @@
-package com.dash.autoswitch
+package com.darsh.autoswitch
 
 import android.content.Context
 import android.content.SharedPreferences

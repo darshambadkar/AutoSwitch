@@ -1,4 +1,4 @@
-package com.dash.autoswitch
+package com.darsh.autoswitch
 
 import android.app.AlarmManager
 import android.app.PendingIntent

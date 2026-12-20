@@ -1,4 +1,4 @@
-package com.dash.autoswitch.ui
+package com.darsh.autoswitch.ui
 
 import android.os.Bundle
 import android.os.Handler
@@ -8,7 +8,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.lifecycle.lifecycleScope
-import com.dash.autoswitch.Engine
+import com.darsh.autoswitch.Engine
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 

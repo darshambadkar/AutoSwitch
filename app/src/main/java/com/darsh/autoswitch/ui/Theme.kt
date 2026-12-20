@@ -1,4 +1,4 @@
-package com.dash.autoswitch.ui
+package com.darsh.autoswitch.ui
 
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme

@@ -1,4 +1,4 @@
-package com.dash.autoswitch
+package com.darsh.autoswitch
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -28,7 +28,7 @@ import com.google.android.gms.location.GeofencingRequest
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
-import com.dash.autoswitch.ui.MainActivity
+import com.darsh.autoswitch.ui.MainActivity
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.tasks.await
 
