@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeveloperMode
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Home
@@ -104,6 +105,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.darsh.autoswitch.Actions
 import com.darsh.autoswitch.Engine
 import com.darsh.autoswitch.Geo
+import com.darsh.autoswitch.Helper
 import com.darsh.autoswitch.LogEntry
 import com.darsh.autoswitch.Mode
 import com.darsh.autoswitch.Perms
@@ -115,6 +117,7 @@ import com.darsh.autoswitch.StateInfo
 import com.darsh.autoswitch.Store
 import com.darsh.autoswitch.Toggle
 import com.darsh.autoswitch.WifiHelper
+import com.darsh.autoswitch.WirelessAdb
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 import androidx.compose.material3.Surface
@@ -131,6 +134,7 @@ private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
 
 private data class Checks(
     val shizuku: ShizukuStatus,
+    val helper: Boolean,
     val fine: Boolean,
     val background: Boolean,
     val locationOn: Boolean,
@@ -138,8 +142,9 @@ private data class Checks(
     val notifications: Boolean,
 ) {
     companion object {
-        fun read(ctx: Context) = Checks(
-            shizuku = Shell.status(),
+        fun read(ctx: Context, helper: Boolean) = Checks(
+            shizuku = Shell.shizukuStatus(),
+            helper = helper,
             fine = Perms.fineLocation(ctx),
             background = Perms.backgroundLocation(ctx),
             locationOn = Perms.locationOn(ctx),
@@ -148,8 +153,11 @@ private data class Checks(
         )
     }
 
+    /** Something can run the switches: the built-in helper or Shizuku. */
+    val canSwitch get() = helper || shizuku == ShizukuStatus.READY
+
     val pending get() = listOf(
-        shizuku == ShizukuStatus.READY, fine, background, battery, notifications,
+        canSwitch, fine, background, battery, notifications,
     ).count { !it }
 }
 
@@ -173,10 +181,17 @@ fun MainScreen(tick: Int) {
     val wifiOffAtHome by Store.wifiOffAtHome.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
 
+    val helperRunning by Helper.running.collectAsStateWithLifecycle()
+    val adb by WirelessAdb.status.collectAsStateWithLifecycle()
     var localTick by remember { mutableIntStateOf(0) }
-    val checks = remember(tick, localTick) { Checks.read(ctx) }
+    val checks = remember(tick, localTick, helperRunning) { Checks.read(ctx, helperRunning) }
     var currentSsid by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(tick, localTick) { currentSsid = WifiHelper.snapshot(ctx).known.firstOrNull() }
+    LaunchedEffect(tick, localTick) {
+        Helper.ping(ctx)
+        currentSsid = WifiHelper.snapshot(ctx).known.firstOrNull()
+    }
+    // Pairing finished in the background: refresh what the screen shows.
+    LaunchedEffect(adb.phase) { if (adb.phase == WirelessAdb.Phase.READY) localTick++ }
 
     fun rearm() {
         scope.launch { Engine.arm(ctx.applicationContext, fromUi = true) }
@@ -197,11 +212,40 @@ fun MainScreen(tick: Int) {
     }
     val fineLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions(), refreshAndArm)
     val bgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), refreshAndArm)
-    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { localTick++ }
+    var setupAfterNotifications by remember { mutableStateOf(false) }
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        localTick++
+        if (setupAfterNotifications) {
+            setupAfterNotifications = false
+            if (granted) WirelessAdb.startSetup(ctx)
+            else toast("Allow notifications: the pairing code is typed into one.")
+        }
+    }
     val settingsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult(), refreshAndArm)
 
     val requestFine = {
         fineLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+    }
+
+    val openShizuku: () -> Unit = {
+        when (checks.shizuku) {
+            ShizukuStatus.NOT_RUNNING -> {
+                val launch = ctx.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
+                if (launch != null) ctx.startActivity(launch)
+                else toast("Shizuku isn't installed")
+            }
+            ShizukuStatus.NO_PERMISSION -> runCatching { Shizuku.requestPermission(7) }
+            ShizukuStatus.READY -> Unit
+        }
+    }
+    // The pairing code goes into a notification, so ask for notifications first on Android 13+.
+    val setUpHelper: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !checks.notifications) {
+            setupAfterNotifications = true
+            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            WirelessAdb.startSetup(ctx)
+        }
     }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
@@ -232,15 +276,12 @@ fun MainScreen(tick: Int) {
                 item {
                     SetupCard(
                         checks = checks,
-                        onShizuku = {
-                            when (checks.shizuku) {
-                                ShizukuStatus.NOT_RUNNING -> {
-                                    val launch = ctx.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
-                                    if (launch != null) ctx.startActivity(launch)
-                                    else toast("Shizuku isn't installed")
-                                }
-                                ShizukuStatus.NO_PERMISSION -> runCatching { Shizuku.requestPermission(7) }
-                                ShizukuStatus.READY -> Unit
+                        onSwitching = {
+                            when {
+                                checks.shizuku == ShizukuStatus.NO_PERMISSION -> openShizuku()
+                                WirelessAdb.supported && WirelessAdb.paired(ctx) -> WirelessAdb.startFromUi(ctx)
+                                WirelessAdb.supported -> setUpHelper()
+                                else -> openShizuku()
                             }
                         },
                         onFine = requestFine,
@@ -400,6 +441,22 @@ fun MainScreen(tick: Int) {
                 }
             }
 
+            item {
+                SwitchingCard(
+                    checks = checks,
+                    paired = remember(localTick, adb.phase, helperRunning) { WirelessAdb.paired(ctx) },
+                    adb = adb,
+                    onSetUp = setUpHelper,
+                    onStart = { WirelessAdb.startFromUi(ctx) },
+                    onPairAgain = {
+                        WirelessAdb.forget(ctx)
+                        localTick++
+                        setUpHelper()
+                    },
+                    onShizuku = openShizuku,
+                )
+            }
+
             item { ActivityCard(log, onClear = { Store.clearLog() }) }
 
             item {
@@ -524,7 +581,7 @@ private fun timeAgo(t: Long): String =
 @Composable
 private fun SetupCard(
     checks: Checks,
-    onShizuku: () -> Unit,
+    onSwitching: () -> Unit,
     onFine: () -> Unit,
     onBackground: () -> Unit,
     onLocationOn: () -> Unit,
@@ -534,15 +591,25 @@ private fun SetupCard(
     SectionCard {
         SectionHeader("Finish setting up", "${checks.pending} left. AutoSwitch needs these to work in the background.")
         SetupRow(
-            done = checks.shizuku == ShizukuStatus.READY,
-            icon = Icons.Rounded.AdminPanelSettings,
-            title = when (checks.shizuku) {
-                ShizukuStatus.NOT_RUNNING -> "Start Shizuku"
-                else -> "Allow Shizuku access"
+            done = checks.canSwitch,
+            icon = Icons.Rounded.DeveloperMode,
+            title = when {
+                checks.shizuku == ShizukuStatus.NO_PERMISSION -> "Allow Shizuku access"
+                !WirelessAdb.supported -> "Start Shizuku"
+                else -> "Let AutoSwitch switch things"
             },
-            body = "Switches mobile data and Bluetooth for you.",
-            button = if (checks.shizuku == ShizukuStatus.NOT_RUNNING) "Open" else "Allow",
-            onClick = onShizuku,
+            body = when {
+                checks.shizuku == ShizukuStatus.NO_PERMISSION -> "Shizuku is running. Allow AutoSwitch to use it."
+                !WirelessAdb.supported -> "Switches mobile data and Bluetooth for you."
+                else -> "Pair the built-in helper with Wireless debugging once. No computer or other app needed. " +
+                    "(Or use Shizuku, see \"How it switches\".)"
+            },
+            button = when {
+                checks.shizuku == ShizukuStatus.NO_PERMISSION -> "Allow"
+                !WirelessAdb.supported -> "Open"
+                else -> "Set up"
+            },
+            onClick = onSwitching,
         )
         SetupRow(checks.fine, Icons.Rounded.LocationOn, "Allow location", "Android only shares Wi-Fi names with apps that have it.", "Allow", onFine)
         SetupRow(
@@ -1120,5 +1187,97 @@ private fun MoreCard(notify: Boolean, onNotify: (Boolean) -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+// ---------------------------------------------------------------- how it switches
+
+@Composable
+private fun SwitchingCard(
+    checks: Checks,
+    paired: Boolean,
+    adb: WirelessAdb.Status,
+    onSetUp: () -> Unit,
+    onStart: () -> Unit,
+    onPairAgain: () -> Unit,
+    onShizuku: () -> Unit,
+) {
+    val autoRestart = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val busy = adb.phase == WirelessAdb.Phase.PAIRING || adb.phase == WirelessAdb.Phase.STARTING
+    SectionCard {
+        SectionHeader(
+            "How it switches",
+            "Android doesn't let apps switch mobile data, Bluetooth or Wi-Fi. AutoSwitch does it with ADB rights, " +
+                "through its built-in helper or through Shizuku.",
+        )
+        ListItem(
+            colors = clearListItem,
+            leadingContent = { Icon(Icons.Rounded.DeveloperMode, null, tint = MaterialTheme.colorScheme.primary) },
+            headlineContent = { Text("Built-in helper") },
+            supportingContent = {
+                Text(
+                    when {
+                        !WirelessAdb.supported -> "Needs Android 11 or newer. Use Shizuku instead."
+                        checks.helper && autoRestart ->
+                            "Running. After a restart it starts again by itself when you're home on Wi-Fi."
+                        checks.helper ->
+                            "Running. After a restart, turn on Wireless debugging and tap Start."
+                        paired && autoRestart ->
+                            "Paired, not running. It starts by itself when you're home on Wi-Fi, or tap Start."
+                        paired -> "Paired, not running. Turn on Wireless debugging, then tap Start."
+                        else -> "Pair once with Wireless debugging, on Wi-Fi. Like Shizuku, but built in."
+                    },
+                )
+            },
+            trailingContent = when {
+                !WirelessAdb.supported || checks.helper || busy -> null
+                paired -> { { FilledTonalButton(onClick = onStart) { Text("Start") } } }
+                else -> { { FilledTonalButton(onClick = onSetUp) { Text("Set up") } } }
+            },
+        )
+        if (adb.phase != WirelessAdb.Phase.IDLE && !(adb.phase == WirelessAdb.Phase.READY && checks.helper && !adb.msg.contains("off again"))) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                }
+                Text(
+                    when (adb.phase) {
+                        WirelessAdb.Phase.WAITING -> "Follow the AutoSwitch notification. ${adb.msg}"
+                        else -> adb.msg
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (adb.phase == WirelessAdb.Phase.FAILED) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (WirelessAdb.supported && paired && !busy) {
+            TextButton(onClick = onPairAgain, modifier = Modifier.padding(start = 44.dp)) { Text("Pair again") }
+        }
+        HorizontalDivider(Modifier.padding(vertical = 4.dp, horizontal = 16.dp))
+        ListItem(
+            colors = clearListItem,
+            leadingContent = { Icon(Icons.Rounded.AdminPanelSettings, null, tint = MaterialTheme.colorScheme.primary) },
+            headlineContent = { Text("Shizuku") },
+            supportingContent = {
+                Text(
+                    when (checks.shizuku) {
+                        ShizukuStatus.READY ->
+                            if (checks.helper) "Running and allowed. Used if the helper stops." else "Running and allowed."
+                        ShizukuStatus.NO_PERMISSION -> "Running, but AutoSwitch isn't allowed to use it yet."
+                        ShizukuStatus.NOT_RUNNING -> "Not running. Optional if the built-in helper is set up."
+                    },
+                )
+            },
+            trailingContent = when (checks.shizuku) {
+                ShizukuStatus.NO_PERMISSION -> { { FilledTonalButton(onClick = onShizuku) { Text("Allow") } } }
+                ShizukuStatus.NOT_RUNNING -> { { OutlinedButton(onClick = onShizuku) { Text("Open") } } }
+                ShizukuStatus.READY -> null
+            },
+        )
     }
 }

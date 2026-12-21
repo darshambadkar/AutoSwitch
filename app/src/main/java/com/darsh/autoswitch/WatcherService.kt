@@ -1,5 +1,6 @@
 package com.darsh.autoswitch
 
+import android.annotation.SuppressLint
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -53,7 +54,7 @@ class WatcherService : Service() {
     /** Connected Wi-Fi networks and their names (null when Android hides the name). */
     private val networks = LinkedHashMap<Network, String?>()
 
-    /** Names read through Shizuku, for networks Android wouldn't name (e.g. Location off). */
+    /** Names read through the helper or Shizuku, for networks Android wouldn't name (e.g. Location off). */
     private var shellNames: List<String>? = null
     private var shellJob: Job? = null
 
@@ -114,6 +115,7 @@ class WatcherService : Service() {
 
     private var lastNotice = ""
 
+    @SuppressLint("MissingPermission") // checked by Perms.notifications
     private fun notice(text: String) {
         if (text == lastNotice || !Perms.notifications(this)) return
         lastNotice = text
@@ -166,13 +168,14 @@ class WatcherService : Service() {
         scheduleEvaluate()
     }
 
-    /** If Android hides a network's name, ask Shizuku once for this set of networks. */
+    /** If Android hides a network's name, ask the helper or Shizuku once for this set of networks. */
     private fun resolveNamesIfNeeded() {
         if (networks.values.none { it == null } || shellNames != null || shellJob?.isActive == true) return
         shellJob = scope.launch {
-            // Right after a cold start Shizuku may need a moment to hand over its binder.
+            // Right after a cold start Shizuku may need a moment to hand over its binder,
+            // and after a reboot the helper may still be starting.
             repeat(3) {
-                if (Shell.awaitReady() == ShizukuStatus.READY) {
+                if (Shell.ready() != null) {
                     val names = WifiHelper.shellSsids()
                     if (!names.isNullOrEmpty()) {
                         shellNames = names
@@ -224,6 +227,10 @@ class WatcherService : Service() {
         val trusted = trustedNow(s)
         Store.setWifiOffAtHome(!wifiOn && presence == Presence.HOME && trusted == null)
 
+        // Home on Wi-Fi: the moment to (re)start the built-in helper, e.g. after a reboot.
+        // Does nothing if it's running, isn't set up, or failed in the last few minutes.
+        if (networks.isNotEmpty() && (trusted != null || presence == Presence.HOME)) WirelessAdb.autoStart(this)
+
         when {
             trusted != null -> {
                 lastTrusted = trusted
@@ -263,7 +270,7 @@ class WatcherService : Service() {
                 }
             }
 
-            else -> notice("Can't read the Wi-Fi name. Is Shizuku running?")
+            else -> notice("Can't read the Wi-Fi name. Is the helper or Shizuku running?")
         }
     }
 

@@ -1,0 +1,4 @@
+Built-in helper: no Shizuku needed on Android 11 and newer.
+• Pair once with Wireless debugging; the notification walks you through it.
+• On Android 13+ the helper starts again by itself after a restart, when you're home on your Wi-Fi.
+• Shizuku still works and is used if the helper isn't running.

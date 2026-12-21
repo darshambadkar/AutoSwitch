@@ -11,8 +11,8 @@ For every situation you pick On, Off or Skip for each switch.
 
 <b>Needs</b>
 <ul>
-<li><a href="https://shizuku.rikka.app/">Shizuku</a>, which lets AutoSwitch switch mobile data, Bluetooth and Wi-Fi.</li>
+<li>On Android 11 and newer, nothing else: AutoSwitch's built-in helper pairs once with your phone's own Wireless debugging, like Shizuku does. Or use <a href="https://shizuku.rikka.app/">Shizuku</a>, which also works on older Android.</li>
 <li>Location permission, because Android only shares the Wi-Fi name with apps that have it.</li>
 </ul>
 
-AutoSwitch has no internet permission, no trackers, no ads and no analytics. The optional place uses Google Play services geofencing.
+AutoSwitch has no trackers, no ads and no analytics, and nothing it does leaves your phone (it only talks to Wireless debugging on the phone itself). The optional place uses Google Play services geofencing.

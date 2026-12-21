@@ -1,5 +1,6 @@
 package com.darsh.autoswitch
 
+import android.content.Context
 import android.content.pm.PackageManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -11,6 +12,9 @@ import kotlin.concurrent.thread
 
 enum class ShizukuStatus { NOT_RUNNING, NO_PERMISSION, READY }
 
+/** What runs AutoSwitch's shell commands. */
+enum class Switcher { HELPER, SHIZUKU }
+
 data class ExecResult(val code: Int, val out: String, val err: String) {
     val ok get() = code == 0 && !looksLikeError(out) && !looksLikeError(err)
 
@@ -18,10 +22,14 @@ data class ExecResult(val code: Int, val out: String, val err: String) {
         s.contains("usage:", true) || s.contains("Exception", false) || s.contains("Error", false)
 }
 
-/** Runs shell commands with ADB (shell) privileges through Shizuku. */
+/**
+ * Runs shell commands with ADB (shell) rights: through AutoSwitch's built-in helper when it's
+ * running, otherwise through Shizuku.
+ */
 object Shell {
+    private val ctx: Context get() = App.context
 
-    fun status(): ShizukuStatus = try {
+    fun shizukuStatus(): ShizukuStatus = try {
         when {
             !Shizuku.pingBinder() || Shizuku.isPreV11() -> ShizukuStatus.NOT_RUNNING
             Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED -> ShizukuStatus.NO_PERMISSION
@@ -31,15 +39,34 @@ object Shell {
         ShizukuStatus.NOT_RUNNING
     }
 
-    /** After a cold start Shizuku hands us its binder a moment later, so wait for it. */
-    suspend fun awaitReady(timeoutMs: Long = 6_000): ShizukuStatus {
-        val end = System.currentTimeMillis() + timeoutMs
-        var s = status()
+    /** Quick check without waiting: the helper answered last time, or Shizuku is ready. */
+    fun available() = Helper.running.value || shizukuStatus() == ShizukuStatus.READY
+
+    /**
+     * Finds something that can run commands: the helper, then Shizuku. If neither is up and you're
+     * home on Wi-Fi, starts the helper (after a reboot, for example). [start] = false skips that.
+     */
+    suspend fun ready(start: Boolean = true): Switcher? {
+        if (Helper.ping(ctx) != null) return Switcher.HELPER
+        if (shizukuStatus() == ShizukuStatus.READY) return Switcher.SHIZUKU
+        if (start && WirelessAdb.mayAutoStart(ctx)) {
+            val ok = runCatching { WirelessAdb.start(ctx) }.getOrDefault(false)
+            if (ok) return Switcher.HELPER
+        }
+        // After a cold start Shizuku hands over its binder a moment later, so wait for it.
+        val end = System.currentTimeMillis() + 6_000
+        var s = shizukuStatus()
         while (s == ShizukuStatus.NOT_RUNNING && System.currentTimeMillis() < end) {
             delay(200)
-            s = status()
+            s = shizukuStatus()
         }
-        return s
+        return if (s == ShizukuStatus.READY) Switcher.SHIZUKU else null
+    }
+
+    /** Runs one of the [Commands]: through the helper if it's up, else through Shizuku. */
+    suspend fun exec(cmd: List<String>, timeoutMs: Long = 8_000): ExecResult {
+        if (Helper.running.value) Helper.exec(ctx, cmd)?.let { return it }
+        return shizukuExec(cmd, timeoutMs)
     }
 
     // Shizuku 13 keeps newProcess private (it nudges apps towards UserService).
@@ -53,9 +80,12 @@ object Shell {
         ).apply { isAccessible = true }
     }
 
-    suspend fun exec(vararg cmd: String, timeoutMs: Long = 8_000): ExecResult = withContext(Dispatchers.IO) {
+    private suspend fun shizukuExec(cmd: List<String>, timeoutMs: Long): ExecResult = withContext(Dispatchers.IO) {
+        if (shizukuStatus() != ShizukuStatus.READY) {
+            return@withContext ExecResult(-1, "", "Neither the helper nor Shizuku is running")
+        }
         try {
-            val p = newProcess.invoke(null, arrayOf(*cmd), null, null) as ShizukuRemoteProcess
+            val p = newProcess.invoke(null, cmd.toTypedArray(), null, null) as ShizukuRemoteProcess
             val out = StringBuilder()
             val err = StringBuilder()
             val tOut = thread { runCatching { out.append(p.inputStream.bufferedReader().readText()) } }
@@ -75,10 +105,10 @@ object Shell {
     }
 
     /** Tries each command in turn until one works. */
-    suspend fun firstWorking(vararg commands: Array<String>): ExecResult {
+    suspend fun firstWorking(commands: List<List<String>>): ExecResult {
         var last = ExecResult(-1, "", "No command")
         for (c in commands) {
-            last = exec(*c)
+            last = exec(c)
             if (last.ok) return last
         }
         return last

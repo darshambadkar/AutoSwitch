@@ -192,6 +192,9 @@ public final class PairingConnectionCtx implements Closeable {
             }
             if (SslUtils.isCustomConscrypt(sslContext)) {
                 conscryptClass = Class.forName("org.conscrypt.Conscrypt");
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // AutoSwitch change: Android 12+ has a public API for this, so no hidden API is needed.
+                return android.net.ssl.SSLSockets.exportKeyingMaterial(sslSocket, EXPORTED_KEY_LABEL, null, length);
             } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                 // Although support for conscrypt has been added in Android 5.0 (Lollipop),
                 // TLS1.3 isn't supported until Android 9 (Pie).

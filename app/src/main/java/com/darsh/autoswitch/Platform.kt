@@ -86,15 +86,15 @@ object WifiHelper {
     }
 
     /**
-     * Reads the connected Wi-Fi names through Shizuku. Unlike the app APIs this works
+     * Reads the connected Wi-Fi names through the helper or Shizuku. Unlike the app APIs this works
      * with Location switched off, so AutoSwitch can still recognise your network.
      */
     suspend fun shellSsids(): List<String>? {
-        if (Shell.status() != ShizukuStatus.READY) return null
-        val r = Shell.exec("cmd", "wifi", "status")
+        if (!Shell.available()) return null
+        val r = Shell.exec(Commands.WIFI_STATUS)
         var names = parseShellStatus(r.out)
         if (names.isEmpty() && !r.out.contains("Wifi is", ignoreCase = true)) {
-            names = parseShellStatus(Shell.exec("sh", "-c", "dumpsys wifi | grep -m 3 'mWifiInfo SSID'").out)
+            names = parseShellStatus(Shell.exec(Commands.WIFI_DUMPSYS).out)
         }
         return names.mapNotNull { clean(it) }
     }
@@ -213,11 +213,13 @@ object Geo {
 object Notifications {
     const val CH_WATCHER = "watcher"
     const val CH_EVENTS = "events"
+    const val CH_HELPER = "helper"
     const val ID_WATCHER = 1
     const val ID_LEAVE = 10
     const val ID_RETURN = 11
     const val ID_PROBLEM = 12
     const val ID_SLEEP = 13
+    const val ID_HELPER = 14
 
     fun createChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -230,6 +232,12 @@ object Notifications {
         nm.createNotificationChannel(
             NotificationChannel(CH_EVENTS, "Switches", NotificationManager.IMPORTANCE_LOW).apply {
                 description = "Tells you what AutoSwitch turned on or off."
+                setShowBadge(false)
+            },
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CH_HELPER, "Built-in helper", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Pairing with Wireless debugging, and telling you if the helper can't start."
                 setShowBadge(false)
             },
         )

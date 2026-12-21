@@ -22,8 +22,8 @@ android {
         applicationId = "com.darsh.autoswitch"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.0.0"
+        versionCode = 6
+        versionName = "1.1.0"
     }
 
     val storePath = signingValue("storeFile", "AUTOSWITCH_KEYSTORE")
@@ -84,6 +84,12 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
     implementation("com.google.android.gms:play-services-location:21.3.0")
+
+    // Built-in helper: pairs with the phone's own Wireless debugging (third_party/, see its README)
+    implementation(project(":libadb"))
+    implementation("org.bouncycastle:bcpkix-jdk15to18:1.87")
+    // Android 11 only: lets pairing reach the platform's TLS key export, as Shizuku does.
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.1")
 
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")

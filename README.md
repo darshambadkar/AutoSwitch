@@ -7,7 +7,8 @@ when you leave your Wi-Fi, and switches them back when you get home. Between tho
 sleeps, so it uses almost no battery.
 
 **[Download the latest APK](https://github.com/darshambadkar/AutoSwitch/releases/latest)** ·
-Android 8.0 or newer · Needs [Shizuku](https://shizuku.rikka.app/) · Package `com.darsh.autoswitch`
+Android 8.0 or newer · Built-in helper (Android 11+) or [Shizuku](https://shizuku.rikka.app/) ·
+Package `com.darsh.autoswitch`
 
 ## Screenshots
 
@@ -32,25 +33,61 @@ Android 8.0 or newer · Needs [Shizuku](https://shizuku.rikka.app/) · Package `
 
 ## How to use
 
-1. Install [Shizuku](https://shizuku.rikka.app/guide/setup/) and start it. Without root, Shizuku has
-   to be started again after each reboot.
-2. Download `AutoSwitch-vX.Y.Z.apk` from [Releases](https://github.com/darshambadkar/AutoSwitch/releases)
+1. Download `AutoSwitch-vX.Y.Z.apk` from [Releases](https://github.com/darshambadkar/AutoSwitch/releases)
    and install it.
-3. Open AutoSwitch and work through the **Finish setting up** card: Shizuku access, location
-   ("Allow all the time"), battery use "Unrestricted" and, if you like, notifications.
-4. Under **Your Wi-Fi networks**, add your home network(s).
-5. Choose what happens in **When I leave**, **When I'm back on my Wi-Fi** and, if you want it,
+2. Open AutoSwitch and work through the **Finish setting up** card: **Let AutoSwitch switch
+   things** (see below), location ("Allow all the time"), battery use "Unrestricted" and
+   notifications.
+3. Under **Your Wi-Fi networks**, add your home network(s).
+4. Choose what happens in **When I leave**, **When I'm back on my Wi-Fi** and, if you want it,
    **Sleep time**. The **Test** buttons run a set of switches right away, so you can check they
    work on your phone.
-6. Turn AutoSwitch on with the switch at the top.
+5. Turn AutoSwitch on with the switch at the top.
 
 Don't force-stop AutoSwitch: that stops the Wi-Fi watcher until you open the app again.
+
+## How it switches: the built-in helper or Shizuku
+
+Android doesn't let apps switch mobile data, Bluetooth or Wi-Fi. Apps with ADB (shell) rights can,
+so AutoSwitch uses one of these:
+
+**Built-in helper (Android 11 and newer, no other app needed).** It works like Shizuku: AutoSwitch
+pairs once with your phone's own Wireless debugging, uses it to start a small helper process with
+ADB rights, then disconnects. The helper keeps running, even off Wi-Fi, until the phone restarts.
+
+1. Connect to Wi-Fi. In AutoSwitch tap **Set up** (in **Finish setting up** or **How it switches**).
+2. Follow the AutoSwitch notification. It moves on by itself as you go:
+   - Turn on **Developer options**: Settings › About phone › tap **Build number** 7 times.
+   - Turn on **Wireless debugging** (Settings › System › Developer options). Tick **Always allow
+     on this network**.
+   - Tap **Pair device with pairing code**. Pull down the notification shade, tap **Enter code** on
+     the AutoSwitch notification and type the 6 digits.
+3. AutoSwitch pairs, starts the helper and says **AutoSwitch is ready**.
+
+After a restart:
+
+- **Android 13 and newer:** AutoSwitch starts the helper again by itself the next time you're home
+  on your Wi-Fi. It switches Wireless debugging on for a moment and off again.
+- **Android 11 and 12:** Android doesn't let apps switch Wireless debugging on. AutoSwitch reminds
+  you once; turn Wireless debugging on, tap **Start** in AutoSwitch, then you can turn it off again.
+
+Like Shizuku, AutoSwitch keeps **USB debugging** on, so the helper isn't stopped when Wireless
+debugging switches itself off as you leave your Wi-Fi. It also stops Android from forgetting the
+pairing after 7 days. The helper only listens on the phone itself (127.0.0.1), only answers
+AutoSwitch (every request is signed with a secret only AutoSwitch knows), and only runs the
+switching commands AutoSwitch needs. While nothing is asked of it, it sleeps and uses no CPU.
+
+**Shizuku.** If you already use [Shizuku](https://shizuku.rikka.app/guide/setup/), start it and
+tap **Allow** in AutoSwitch. If both are set up, AutoSwitch uses the helper and falls back to
+Shizuku.
 
 ## Permissions
 
 | Permission | Why AutoSwitch needs it |
 | --- | --- |
-| Shizuku | Android doesn't let normal apps switch mobile data, Bluetooth or Wi-Fi. Shizuku runs those commands (`svc data`, `svc bluetooth`, `svc wifi`, Battery Saver and Location) with ADB rights. |
+| Wireless debugging / Shizuku | Android doesn't let normal apps switch mobile data, Bluetooth or Wi-Fi. The built-in helper or Shizuku runs those commands (`svc data`, `svc bluetooth`, `svc wifi`, Battery Saver and Location) with ADB rights. |
+| Internet | Only to reach Wireless debugging and the built-in helper on the phone itself (127.0.0.1). AutoSwitch never connects to the internet. |
+| Write secure settings | AutoSwitch grants this to itself through Wireless debugging. It keeps USB debugging on, keeps the pairing from expiring, and on Android 13+ switches Wireless debugging on after a restart. |
 | Location (precise) | Android only tells an app the name of the Wi-Fi you're on if it has location access. Also used for the optional place. |
 | Location all the time | Reads the Wi-Fi name and watches your place while the app is closed. |
 | Wi-Fi and network state | Notices when Wi-Fi connects, drops or is switched off. |
@@ -61,8 +98,9 @@ Don't force-stop AutoSwitch: that stops the Wi-Fi watcher until you open the app
 | Ignore battery optimisations | Asks for "Unrestricted" battery use so Android doesn't stop the watcher. |
 | Exact alarms | One alarm at the start and one at the end of sleep time. |
 
-AutoSwitch has **no internet permission**, no trackers, no ads and no analytics. Your settings and
-the activity log stay on your phone. The optional place uses Google Play services geofencing.
+AutoSwitch has no trackers, no ads and no analytics, and nothing it does leaves your phone. Your
+settings and the activity log stay on your phone. The optional place uses Google Play services
+geofencing.
 
 ## Battery
 
