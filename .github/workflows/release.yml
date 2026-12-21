@@ -1,0 +1,100 @@
+# Builds the signed APK and publishes it to a GitHub Release as AutoSwitch-<tag>.apk.
+#
+# Runs when a tag like v1.0.1 is pushed. It can also be started by hand from the Actions tab
+# for a tag that already exists.
+#
+# Needs these repository secrets (Settings → Secrets and variables → Actions):
+#   KEYSTORE_BASE64    the release keystore, base64-encoded
+#   KEYSTORE_PASSWORD  its password
+#   KEY_ALIAS          the key's alias (autoswitch)
+#   KEY_PASSWORD       the key's password
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and release, e.g. v1.0.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      # SHA-256 of the AutoSwitch signing certificate. A build signed with any other key is rejected,
+      # because Android wouldn't install it over the existing app.
+      EXPECTED_CERT: 3776ba99fa1bd21d2c4f02e8e01a785143a1ef86c29e131a963900df5b6fefb9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Check the signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          for s in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!s}" ]; then
+              echo "::error::The repository secret $s is missing. Add it under Settings → Secrets and variables → Actions, then re-run this workflow."
+              exit 1
+            fi
+          done
+
+      - name: Check the version matches the tag
+        run: |
+          version=$(sed -n 's/^ *versionName = "\(.*\)"/\1/p' app/build.gradle.kts)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::versionName is $version but the tag is $TAG. Set versionName to ${TAG#v} or use tag v$version."
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build the signed APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          AUTOSWITCH_KEYSTORE: ${{ runner.temp }}/release.keystore
+          AUTOSWITCH_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          AUTOSWITCH_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          AUTOSWITCH_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$AUTOSWITCH_KEYSTORE"
+          ./gradlew --no-daemon :app:assembleRelease
+          rm -f "$AUTOSWITCH_KEYSTORE"
+          cp app/build/outputs/apk/release/app-release.apk "AutoSwitch-$TAG.apk"
+
+      - name: Check the signature
+        run: |
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
+          "$apksigner" verify --print-certs "AutoSwitch-$TAG.apk" | tee signers.txt
+          grep -q "SHA-256 digest: $EXPECTED_CERT" signers.txt || {
+            echo "::error::The APK isn't signed with the AutoSwitch key."
+            exit 1
+          }
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          code=$(sed -n 's/^ *versionCode = \([0-9]*\)/\1/p' app/build.gradle.kts)
+          notes="fastlane/metadata/android/en-US/changelogs/$code.txt"
+          [ -f "$notes" ] || { echo "AutoSwitch $TAG" > notes.txt; notes=notes.txt; }
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "AutoSwitch-$TAG.apk" --clobber
+          else
+            gh release create "$TAG" "AutoSwitch-$TAG.apk" --title "AutoSwitch $TAG" --notes-file "$notes"
+          fi

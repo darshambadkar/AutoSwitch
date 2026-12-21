@@ -14,3 +14,4 @@ captures/
 # Signing key: keep it safe, but out of git
 *.keystore
 *.jks
+keystore.properties

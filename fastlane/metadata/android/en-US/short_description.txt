@@ -1,0 +1,1 @@
+Switches mobile data, Bluetooth and more when you leave or reach your Wi-Fi

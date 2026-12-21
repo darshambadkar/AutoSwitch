@@ -1,0 +1,18 @@
+AutoSwitch turns mobile data, Bluetooth, Wi-Fi, Battery Saver and Location on or off for you when you leave your Wi-Fi, and switches them back when you get home. Between those moments it sleeps, so it uses almost no battery.
+
+<b>What it does</b>
+<ul>
+<li><b>When you leave:</b> you lose all of your Wi-Fi networks for longer than a delay you choose. By default it turns mobile data on.</li>
+<li><b>When you're back:</b> you connect to one of your networks again. By default it turns mobile data and Bluetooth off.</li>
+<li><b>Wi-Fi switched off at home</b> doesn't count as leaving. If you set a place, leaving that place counts instead.</li>
+<li><b>Sleep time (optional):</b> every night it switches what you choose, then stops completely until the morning.</li>
+</ul>
+For every situation you pick On, Off or Skip for each switch.
+
+<b>Needs</b>
+<ul>
+<li><a href="https://shizuku.rikka.app/">Shizuku</a>, which lets AutoSwitch switch mobile data, Bluetooth and Wi-Fi.</li>
+<li>Location permission, because Android only shares the Wi-Fi name with apps that have it.</li>
+</ul>
+
+AutoSwitch has no internet permission, no trackers, no ads and no analytics. The optional place uses Google Play services geofencing.

@@ -113,14 +113,6 @@ object Store {
         _sleepActive.value = prefs.getBoolean("sleep_active", false)
     }
 
-    /** Only for rendering the screen in screenshot tests. */
-    fun preview(settings: Settings, state: StateInfo, log: List<LogEntry>, sleeping: Boolean = false) {
-        _sleepActive.value = sleeping
-        _settings.value = settings
-        _state.value = state
-        _log.value = log
-    }
-
     // ---------- settings ----------
 
     @Synchronized
