@@ -1,7 +1,7 @@
 # Builds the signed APK and publishes it to a GitHub Release as AutoSwitch-<tag>.apk.
 #
-# Runs when a tag like v1.0.1 is pushed. It can also be started by hand from the Actions tab
-# for a tag that already exists.
+# Runs when a tag like v1.0.1 is pushed, or when a release is published on GitHub (for example from
+# the website on a phone). It can also be started by hand from the Actions tab for an existing tag.
 #
 # Needs these repository secrets (Settings → Secrets and variables → Actions):
 #   KEYSTORE_BASE64    the release keystore, base64-encoded
@@ -13,6 +13,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -21,6 +23,12 @@ on:
 
 permissions:
   contents: write
+
+# Publishing a release on the website can fire both the tag and the release trigger. Only the newest
+# run for a tag carries on, so the APK is built once.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   release:
