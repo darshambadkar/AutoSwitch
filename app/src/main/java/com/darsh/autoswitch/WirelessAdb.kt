@@ -2,6 +2,7 @@ package com.darsh.autoswitch
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -13,6 +14,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -197,6 +199,17 @@ object WirelessAdb {
             if (!toggle) throw SetupError("Wireless debugging is off. Turn it on, then try again.")
             runCatching { Settings.Global.putInt(cr, ADB_WIFI, 1) }
         }
+        try {
+            return findAndConnect(ctx, mg, toggle, wasOn)
+        } catch (e: Exception) {
+            if (!wasOn) runCatching { Settings.Global.putInt(cr, ADB_WIFI, 0) } // put it back as it was
+            throw e
+        }
+    }
+
+    private suspend fun findAndConnect(ctx: Context, mg: Manager, toggle: Boolean, wasOn: Boolean): Boolean {
+        val cr = ctx.contentResolver
+        val p = prefs(ctx)
         // Just switched on: Android may ask to allow this network, so give that time.
         var port = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, if (wasOn) 15_000 else 30_000)
         if (port == null && toggle && wasOn) {
@@ -255,28 +268,52 @@ object WirelessAdb {
         if (!supported) throw SetupError("The built-in helper needs Android 11 or newer.")
         if (!paired(ctx)) throw SetupError("Pair AutoSwitch with Wireless debugging first.")
 
+        // Keep the phone awake for the few seconds this takes, even with the screen off.
+        val wake = ctx.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoSwitch:helper")
+            .apply { setReferenceCounted(false); acquire(120_000) }
         val mg = mgr(ctx)
-        val switchedOn = connect(ctx, mg)
+        var switchedOn = false
+        var started = false
         try {
-            if (!canToggle(ctx)) {
-                exec(mg, "pm grant ${ctx.packageName} ${Manifest.permission.WRITE_SECURE_SETTINGS}")
+            switchedOn = connect(ctx, mg)
+            try {
+                if (!canToggle(ctx)) {
+                    exec(mg, "pm grant ${ctx.packageName} ${Manifest.permission.WRITE_SECURE_SETTINGS}")
+                }
+                keepAdbAlive(ctx)
+                for (attempt in 1..2) {
+                    exec(mg, Helper.launchCommand(ctx))
+                    if (waitForHelper(ctx)) {
+                        started = true
+                        break
+                    }
+                    // Say why in the activity log, then try once more on another port in case ours is taken.
+                    val log = runCatching { exec(mg, Helper.READ_LOG, 5_000) }.getOrNull()?.trim().orEmpty()
+                    Store.log("The helper didn't start", log.ifBlank { "It printed nothing." }.take(600), ok = false)
+                    if (attempt == 1) Helper.newPort(ctx)
+                }
+            } finally {
+                runCatching { mg.disconnect() }
             }
-            keepAdbAlive(ctx)
-            exec(mg, Helper.launchCommand(ctx))
+            if (!started) throw SetupError("The helper didn't start. See Activity for why, or use Shizuku.")
+            return true
         } finally {
-            runCatching { mg.disconnect() }
+            // Leave Wireless debugging as it was. With USB debugging kept on, a running helper doesn't need it.
+            if (switchedOn && (!started || global(ctx, Settings.Global.ADB_ENABLED))) {
+                runCatching { Settings.Global.putInt(ctx.contentResolver, ADB_WIFI, 0) }
+            }
+            runCatching { wake.release() }
         }
+    }
+
+    /** Waits up to 10 seconds for a freshly launched helper to answer. */
+    private suspend fun waitForHelper(ctx: Context): Boolean {
         repeat(40) {
             delay(250)
-            if (Helper.ping(ctx) != null) {
-                // Leave Wireless debugging as it was. With USB debugging kept on, the helper doesn't need it.
-                if (switchedOn && global(ctx, Settings.Global.ADB_ENABLED)) {
-                    runCatching { Settings.Global.putInt(ctx.contentResolver, ADB_WIFI, 0) }
-                }
-                return true
-            }
+            if (Helper.ping(ctx) != null) return true
         }
-        throw SetupError("The helper didn't start. Try again, or use Shizuku.")
+        return false
     }
 
     /** Whether AutoSwitch may start the helper by itself right now (it isn't running, and you're home on Wi-Fi). */
@@ -285,13 +322,14 @@ object WirelessAdb {
             System.currentTimeMillis() - lastAutoFail > 5 * 60_000
 
     /**
-     * Called by the Wi-Fi watcher when you're on your Wi-Fi. Restarts the helper after a reboot.
-     * Gives up for 5 minutes after a failure, and tells you once per boot if it can't.
+     * Called by the Wi-Fi watcher when you're on your Wi-Fi, and when you switch Wireless debugging
+     * on ([byUser]). Restarts the helper after a reboot. Unless [byUser], gives up for 5 minutes
+     * after a failure. Tells you once per boot if it can't.
      */
-    fun autoStart(ctx: Context) {
+    fun autoStart(ctx: Context, byUser: Boolean = false) {
         val app = ctx.applicationContext
         if (!supported || !paired(app) || Helper.running.value || inFlight?.isActive == true) return
-        if (System.currentTimeMillis() - lastAutoFail < 5 * 60_000) return
+        if (!byUser && System.currentTimeMillis() - lastAutoFail < 5 * 60_000) return
         scope.launch {
             if (Helper.ping(app) != null) return@launch // already up (AutoSwitch itself had restarted)
             val err = runCatching { start(app) }.exceptionOrNull()
@@ -304,16 +342,35 @@ object WirelessAdb {
             if (Shell.shizukuStatus() == ShizukuStatus.READY) return@launch
             val boot = runCatching { Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT) }.getOrDefault(-1)
             val p = prefs(app)
-            if (p.getInt("told_boot", -2) == boot) return@launch
+            if (!byUser && p.getInt("told_boot", -2) == boot) return@launch
             p.edit().putInt("told_boot", boot).apply()
             val why = err?.message ?: "It didn't start."
             Store.log("Built-in helper isn't running", why, ok = false)
+            val needsYou = !wirelessOn(app) && !(canSwitchOnItself && canToggle(app))
             post(
                 app, "AutoSwitch can't switch yet",
-                if (!canSwitchOnItself) "Turn on Wireless debugging, then tap here to start the helper." else "$why Tap to start it.",
-                open = Notifications.openApp(app),
+                if (needsYou) "After a restart, turn on Wireless debugging once. AutoSwitch starts its helper by itself as soon as it's on."
+                else "$why Tap to open AutoSwitch.",
+                open = if (needsYou) activity(app, wirelessDebugging()) else Notifications.openApp(app),
             )
         }
+    }
+
+    /**
+     * Watches the Wireless debugging switch while the Wi-Fi watcher runs, so switching it on (after
+     * a restart on Android 11 and 12, say) is all it takes to start the helper. Costs nothing: Android
+     * only calls it when the switch changes. Returns a function that stops watching.
+     */
+    fun watchWirelessDebugging(ctx: Context): () -> Unit {
+        if (!supported) return {}
+        val app = ctx.applicationContext
+        val o = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                if (wirelessOn(app) && paired(app)) autoStart(app, byUser = true)
+            }
+        }
+        app.contentResolver.registerContentObserver(Settings.Global.getUriFor(ADB_WIFI), false, o)
+        return { runCatching { app.contentResolver.unregisterContentObserver(o) } }
     }
 
     /** Forgets the pairing. The phone may still list "AutoSwitch" under paired devices; you can remove it there. */
@@ -467,6 +524,36 @@ object WirelessAdb {
     private fun activity(ctx: Context, intent: Intent): PendingIntent =
         PendingIntent.getActivity(ctx, 3, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
+    /** True while [HelperSetupService] shows the helper notification as its own. */
+    @Volatile var inService = false
+
+    /** The last notification posted while the service ran, shown on its own once the service ends. */
+    @Volatile private var held: Notification? = null
+
+    private fun builder(ctx: Context, title: String, text: String) =
+        NotificationCompat.Builder(ctx, Notifications.CH_HELPER)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+
+    /** The setup service's own notification. */
+    fun progress(ctx: Context, title: String): Notification =
+        builder(ctx, title, "This takes a few seconds.").setOnlyAlertOnce(true).setSilent(true).setOngoing(true).build()
+
+    @SuppressLint("MissingPermission")
+    fun postHeld(ctx: Context) {
+        val n = held ?: return
+        held = null
+        val nm = NotificationManagerCompat.from(ctx)
+        if (nm.areNotificationsEnabled()) nm.notify(Notifications.ID_HELPER, n)
+    }
+
+    fun dropHeld() {
+        held = null
+    }
+
     @SuppressLint("MissingPermission")
     private fun post(
         ctx: Context, title: String, text: String,
@@ -474,12 +561,7 @@ object WirelessAdb {
     ) {
         val nm = NotificationManagerCompat.from(ctx)
         if (!nm.areNotificationsEnabled()) return
-        val n = NotificationCompat.Builder(ctx, Notifications.CH_HELPER)
-            .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+        val n = builder(ctx, title, text)
             .setOnlyAlertOnce(quiet)
             .setAutoCancel(done)
         if (done) n.setTimeoutAfter(15_000)
@@ -495,7 +577,13 @@ object WirelessAdb {
                     .build(),
             )
         }
-        nm.notify(Notifications.ID_HELPER, n.build())
+        if (inService) {
+            // The service owns this notification for now: update it quietly, show the last one when it ends.
+            held = n.build()
+            nm.notify(Notifications.ID_HELPER, n.setOnlyAlertOnce(true).setSilent(true).setOngoing(true).build())
+        } else {
+            nm.notify(Notifications.ID_HELPER, n.build())
+        }
     }
 }
 
@@ -505,7 +593,7 @@ class AdbPairReceiver : BroadcastReceiver() {
         val code = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(WirelessAdb.KEY_CODE)
             ?.filter(Char::isDigit)?.toString()
         if (code.isNullOrEmpty()) return
-        val pending = goAsync()
-        WirelessAdb.pairAsync(ctx, code).invokeOnCompletion { pending.finish() }
+        // Pairing and starting take longer than a receiver may run, so a short service does it.
+        HelperSetupService.pair(ctx, code)
     }
 }

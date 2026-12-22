@@ -106,6 +106,7 @@ import com.darsh.autoswitch.Actions
 import com.darsh.autoswitch.Engine
 import com.darsh.autoswitch.Geo
 import com.darsh.autoswitch.Helper
+import com.darsh.autoswitch.HelperSetupService
 import com.darsh.autoswitch.LogEntry
 import com.darsh.autoswitch.Mode
 import com.darsh.autoswitch.Perms
@@ -279,7 +280,7 @@ fun MainScreen(tick: Int) {
                         onSwitching = {
                             when {
                                 checks.shizuku == ShizukuStatus.NO_PERMISSION -> openShizuku()
-                                WirelessAdb.supported && WirelessAdb.paired(ctx) -> WirelessAdb.startFromUi(ctx)
+                                WirelessAdb.supported && WirelessAdb.paired(ctx) -> HelperSetupService.start(ctx)
                                 WirelessAdb.supported -> setUpHelper()
                                 else -> openShizuku()
                             }
@@ -447,12 +448,20 @@ fun MainScreen(tick: Int) {
                     paired = remember(localTick, adb.phase, helperRunning) { WirelessAdb.paired(ctx) },
                     adb = adb,
                     onSetUp = setUpHelper,
-                    onStart = { WirelessAdb.startFromUi(ctx) },
+                    onStart = { HelperSetupService.start(ctx) },
                     onPairAgain = {
                         WirelessAdb.forget(ctx)
                         localTick++
                         setUpHelper()
                     },
+                    onPair = { code -> HelperSetupService.pair(ctx, code) },
+                    onStop = {
+                        scope.launch {
+                            Helper.stop(ctx)
+                            toast("Helper stopped. Tap Start to run it again.")
+                        }
+                    },
+                    wirelessOn = remember(localTick, adb) { WirelessAdb.wirelessOn(ctx) },
                     onShizuku = openShizuku,
                 )
             }
@@ -1200,6 +1209,9 @@ private fun SwitchingCard(
     onSetUp: () -> Unit,
     onStart: () -> Unit,
     onPairAgain: () -> Unit,
+    onPair: (String) -> Unit,
+    onStop: () -> Unit,
+    wirelessOn: Boolean,
     onShizuku: () -> Unit,
 ) {
     val autoRestart = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
@@ -1232,7 +1244,13 @@ private fun SwitchingCard(
             trailingContent = when {
                 !WirelessAdb.supported || checks.helper || busy -> null
                 paired -> { { FilledTonalButton(onClick = onStart) { Text("Start") } } }
-                else -> { { FilledTonalButton(onClick = onSetUp) { Text("Set up") } } }
+                else -> {
+                    {
+                        FilledTonalButton(onClick = onSetUp) {
+                            Text(if (adb.phase == WirelessAdb.Phase.WAITING) "Continue" else "Set up")
+                        }
+                    }
+                }
             },
         )
         if (adb.phase != WirelessAdb.Phase.IDLE && !(adb.phase == WirelessAdb.Phase.READY && checks.helper && !adb.msg.contains("off again"))) {
@@ -1255,8 +1273,35 @@ private fun SwitchingCard(
                 )
             }
         }
+        // Pairing step: the code can also be typed here, with Settings and AutoSwitch side by side
+        // (Settings closes the code when you leave it, so the notification is the usual way).
+        if (WirelessAdb.supported && !paired && !busy && adb.phase != WirelessAdb.Phase.IDLE && wirelessOn) {
+            var code by remember { mutableStateOf("") }
+            Column(Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, bottom = 8.dp)) {
+                Text(
+                    "Or use split screen with Settings and type the code here:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = code,
+                        onValueChange = { v -> code = v.filter(Char::isDigit).take(6) },
+                        label = { Text("Pairing code") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(onClick = { onPair(code); code = "" }, enabled = code.length == 6) { Text("Pair") }
+                }
+            }
+        }
         if (WirelessAdb.supported && paired && !busy) {
-            TextButton(onClick = onPairAgain, modifier = Modifier.padding(start = 44.dp)) { Text("Pair again") }
+            Row(Modifier.padding(start = 44.dp)) {
+                TextButton(onClick = onPairAgain) { Text("Pair again") }
+                if (checks.helper) TextButton(onClick = onStop) { Text("Stop helper") }
+            }
         }
         HorizontalDivider(Modifier.padding(vertical = 4.dp, horizontal = 16.dp))
         ListItem(

@@ -26,20 +26,33 @@ object HelperMain {
     const val PROCESS_NAME = "autoswitchd"
     const val SECRET_ENV = "AUTOSWITCH_SECRET"
 
+    // What it prints goes to a log file AutoSwitch reads over Wireless debugging when a start fails.
     @JvmStatic
     fun main(args: Array<String>) {
         val port = args.firstOrNull()?.toIntOrNull()
         val secret = System.getenv(SECRET_ENV)
-        if (port == null || secret.isNullOrEmpty()) exitProcess(2)
+        if (port == null || secret.isNullOrEmpty()) {
+            System.err.println("$PROCESS_NAME: started without a port or secret")
+            exitProcess(2)
+        }
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            System.err.println("$PROCESS_NAME: crash in ${t.name}")
+            e.printStackTrace()
+            exitProcess(1)
+        }
 
         val server = try {
             ServerSocket().apply {
                 reuseAddress = true
                 bind(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 16)
             }
-        } catch (_: IOException) {
-            exitProcess(3) // port taken: another copy is already running
+        } catch (e: IOException) {
+            System.err.println("$PROCESS_NAME: can't listen on 127.0.0.1:$port ($e)")
+            exitProcess(3) // port taken: AutoSwitch picks another and tries again
         }
+        val uid = runCatching { android.os.Process.myUid() }.getOrDefault(-1)
+        println("$PROCESS_NAME ${Wire.VERSION}: listening on 127.0.0.1:$port as uid $uid")
+        System.out.flush()
         serve(server, secret, ::run) { exitProcess(0) }
     }
 

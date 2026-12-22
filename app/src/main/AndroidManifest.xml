@@ -56,6 +56,13 @@
 
         <!-- Runs while AutoSwitch is on, except during sleep time. It holds a network callback
              and does nothing until Wi-Fi connects, disconnects or is switched off. -->
+        <!-- Runs for the few seconds AutoSwitch pairs with Wireless debugging or starts its helper,
+             so Android doesn't freeze it halfway (Shizuku pairs the same way). -->
+        <service
+            android:name=".HelperSetupService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
+
         <service
             android:name=".WatcherService"
             android:exported="false"

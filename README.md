@@ -61,15 +61,19 @@ ADB rights, then disconnects. The helper keeps running, even off Wi-Fi, until th
    - Turn on **Wireless debugging** (Settings › System › Developer options). Tick **Always allow
      on this network**.
    - Tap **Pair device with pairing code**. Pull down the notification shade, tap **Enter code** on
-     the AutoSwitch notification and type the 6 digits.
+     the AutoSwitch notification and type the 6 digits. (Or put Settings and AutoSwitch in split
+     screen and type the code in AutoSwitch.)
 3. AutoSwitch pairs, starts the helper and says **AutoSwitch is ready**.
 
 After a restart:
 
 - **Android 13 and newer:** AutoSwitch starts the helper again by itself the next time you're home
   on your Wi-Fi. It switches Wireless debugging on for a moment and off again.
-- **Android 11 and 12:** Android doesn't let apps switch Wireless debugging on. AutoSwitch reminds
-  you once; turn Wireless debugging on, tap **Start** in AutoSwitch, then you can turn it off again.
+- **Android 11 and 12:** Android doesn't let apps switch Wireless debugging on, so AutoSwitch
+  reminds you once. Turn Wireless debugging on: AutoSwitch notices and starts the helper by itself.
+  Then you can turn it off again.
+
+If the helper doesn't start, the **Activity** list says why.
 
 Like Shizuku, AutoSwitch keeps **USB debugging** on, so the helper isn't stopped when Wireless
 debugging switches itself off as you leave your Wi-Fi. It also stops Android from forgetting the

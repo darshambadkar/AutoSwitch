@@ -75,9 +75,13 @@ class WatcherService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /** Stops watching the Wireless debugging switch (see [WirelessAdb.watchWirelessDebugging]). */
+    private var stopWatchingAdb: () -> Unit = {}
+
     override fun onCreate() {
         super.onCreate()
         instance = this
+        stopWatchingAdb = WirelessAdb.watchWirelessDebugging(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -336,6 +340,7 @@ class WatcherService : Service() {
 
     override fun onDestroy() {
         instance = null
+        stopWatchingAdb()
         main.removeCallbacks(evaluateRunnable)
         callback?.let { runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } }
         callback = null
