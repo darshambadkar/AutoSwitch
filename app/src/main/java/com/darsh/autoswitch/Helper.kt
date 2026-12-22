@@ -50,16 +50,19 @@ object Helper {
 
     private val PORTS = 20_000..32_000
 
-    /** The secret shared with the helper. Created once, kept in AutoSwitch's private storage. */
+    /** The secret shared with the running helper, kept in AutoSwitch's private storage. */
     @Synchronized
-    fun secret(ctx: Context): String {
-        val p = prefs(ctx)
-        return p.getString("secret", null) ?: Wire.newSecret().also { p.edit().putString("secret", it).apply() }
-    }
+    fun secret(ctx: Context): String = prefs(ctx).getString("secret", null) ?: newSecret(ctx)
+
+    /** Each start gets its own secret, so one that ended up in the wrong hands is worth nothing. */
+    @Synchronized
+    private fun newSecret(ctx: Context): String =
+        Wire.newSecret().also { prefs(ctx).edit().putString("secret", it).apply() }
 
     private fun call(ctx: Context, req: Wire.Request, readTimeoutMs: Int): Wire.Response? = try {
         Socket().use { s ->
-            s.connect(InetSocketAddress(Wire.LOOPBACK, port(ctx)), 1_000)
+            // If the helper is gone Android refuses at once, so only a very busy phone ever waits this long.
+            s.connect(InetSocketAddress(Wire.LOOPBACK, port(ctx)), 3_000)
             s.soTimeout = readTimeoutMs
             Wire.call(s, secret(ctx), req)
         }
@@ -69,7 +72,7 @@ object Helper {
 
     /** Asks the helper if it's there. Returns its version, or null. */
     suspend fun ping(ctx: Context): Int? = withContext(Dispatchers.IO) {
-        val v = call(ctx, Wire.Request("ping"), 2_000)?.code
+        val v = call(ctx, Wire.Request("ping"), 6_000)?.code
         version = v ?: 0
         _running.value = v != null
         v
@@ -102,10 +105,13 @@ object Helper {
         watcher = thread(isDaemon = true, name = "helper-watch") {
             val held = try {
                 Socket().use { s ->
-                    s.connect(InetSocketAddress(Wire.LOOPBACK, port(ctx)), 1_000)
-                    s.soTimeout = 5_000
-                    val ok = (Wire.call(s, secret(ctx), Wire.Request("watch"))?.code ?: -1) >= 0
+                    s.connect(InetSocketAddress(Wire.LOOPBACK, port(ctx)), 3_000)
+                    s.soTimeout = 6_000
+                    val v = Wire.call(s, secret(ctx), Wire.Request("watch"))?.code ?: -1
+                    val ok = v >= 0
                     if (ok) {
+                        version = maxOf(v, version)
+                        _running.value = true
                         s.soTimeout = 0
                         runCatching { s.getInputStream().read() }
                     }
@@ -115,7 +121,10 @@ object Helper {
                 false
             }
             watcher = null
-            if (held) onGone()
+            if (held) {
+                _running.value = false
+                onGone()
+            }
         }
     }
 
@@ -148,7 +157,7 @@ object Helper {
             "(: > \$L) 2>/dev/null || L=/dev/null",
             "S=setsid",
             "command -v setsid >/dev/null 2>&1 || S=nohup",
-            "CLASSPATH='$apk' ${HelperMain.SECRET_ENV}='${secret(ctx)}' \$S app_process /system/bin " +
+            "CLASSPATH='$apk' ${HelperMain.SECRET_ENV}='${newSecret(ctx)}' \$S app_process /system/bin " +
                 "--nice-name=${HelperMain.PROCESS_NAME} $main ${port(ctx)} </dev/null >\$L 2>&1 & P=\$!",
             "i=0",
             "while [ \$i -lt 60 ] && [ -d /proc/\$P ] && ! grep -q ${HelperMain.LISTENING} \$L; do sleep 0.25; i=\$((i+1)); done",

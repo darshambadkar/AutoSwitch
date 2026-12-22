@@ -1,6 +1,7 @@
 package com.darsh.autoswitch
 
-data class ActionResult(val toggle: Toggle, val mode: Mode, val ok: Boolean, val message: String)
+/** [notReady]: nothing was tried, as neither the helper nor Shizuku could switch. */
+data class ActionResult(val toggle: Toggle, val mode: Mode, val ok: Boolean, val message: String, val notReady: Boolean = false)
 
 object Actions {
 
@@ -16,7 +17,7 @@ object Actions {
                 WirelessAdb.paired(App.context) -> "the helper isn't running"
                 else -> "set up the helper or Shizuku"
             }
-            return todo.map { ActionResult(it.key, it.value, false, why) }
+            return todo.map { ActionResult(it.key, it.value, false, why, notReady = true) }
         }
 
         return todo.map { (t, m) ->

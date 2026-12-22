@@ -12,14 +12,12 @@ import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 import androidx.annotation.StringDef;
 
-import java.io.IOException;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
-import java.net.ServerSocket;
 import java.net.SocketException;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.Objects;
 
@@ -61,6 +59,10 @@ public class AdbMdns {
     private boolean mRunning;
     @Nullable
     private String mServiceName;
+    // AutoSwitch: everything found so far, so it can be asked about again.
+    private final ArrayDeque<NsdServiceInfo> mFound = new ArrayDeque<>();
+    @Nullable
+    private ResolveListener mResolving;
 
     public AdbMdns(@NonNull Context context, @ServiceType @NonNull String serviceType,
                    @NonNull OnAdbDaemonDiscoveredListener portChangeListener) {
@@ -100,10 +102,39 @@ public class AdbMdns {
     }
 
     private void onServiceFound(NsdServiceInfo serviceInfo) {
-        mNsdManager.resolveService(serviceInfo, new ResolveListener(this));
+        synchronized (mFound) {
+            mFound.removeIf(s -> Objects.equals(s.getServiceName(), serviceInfo.getServiceName()));
+            mFound.addFirst(serviceInfo);
+        }
+        resolveNext();
+    }
+
+    /**
+     * AutoSwitch: asks about the next service found so far. Android first answers with the port it remembers,
+     * which is wrong for up to two minutes after Wireless debugging restarts, and before Android 14 it
+     * refuses to look up two services at once. Calling this every so often gets past both.
+     */
+    public void resolveNext() {
+        if (!mRunning) return;
+        synchronized (mFound) {
+            NsdServiceInfo next = mFound.pollFirst();
+            if (next == null) return;
+            mFound.addLast(next);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && mResolving != null && !mResolving.mDone) {
+                try {
+                    mNsdManager.stopServiceResolution(mResolving);
+                } catch (IllegalArgumentException ignore) { // it just finished
+                }
+            }
+            mResolving = new ResolveListener(this);
+            mNsdManager.resolveService(next, mResolving);
+        }
     }
 
     private void onServiceLost(NsdServiceInfo serviceInfo) {
+        synchronized (mFound) {
+            mFound.removeIf(s -> Objects.equals(s.getServiceName(), serviceInfo.getServiceName()));
+        }
         if (mServiceName != null && mServiceName.equals(serviceInfo.getServiceName())) {
             mAdbDaemonDiscoveredListener.onPortChanged(serviceInfo.getHost(), -1);
         }
@@ -115,8 +146,8 @@ public class AdbMdns {
             for (NetworkInterface networkInterface : Collections.list(NetworkInterface.getNetworkInterfaces())) {
                 for (InetAddress inetAddress : Collections.list(networkInterface.getInetAddresses())) {
                     String inetHost = inetAddress.getHostAddress();
-                    if (Objects.equals(inetHost, serviceInfo.getHost().getHostAddress())
-                            && isPortAvailable(serviceInfo.getPort())) {
+                    // AutoSwitch: the caller checks the port (some phones only listen on the Wi-Fi address).
+                    if (Objects.equals(inetHost, serviceInfo.getHost().getHostAddress())) {
                         mServiceName = serviceInfo.getServiceName();
                         mAdbDaemonDiscoveredListener.onPortChanged(serviceInfo.getHost(), serviceInfo.getPort());
                     }
@@ -124,15 +155,6 @@ public class AdbMdns {
             }
         } catch (SocketException e) {
             e.printStackTrace();
-        }
-    }
-
-    private boolean isPortAvailable(int port) {
-        try (ServerSocket socket = new ServerSocket()) {
-            socket.bind(new InetSocketAddress(AndroidUtils.getHostIpAddress(mContext), port), 1);
-            return false;
-        } catch (IOException e) {
-            return true;
         }
     }
 
@@ -176,6 +198,7 @@ public class AdbMdns {
     private static class ResolveListener implements NsdManager.ResolveListener {
         @NonNull
         private final AdbMdns mAdbMdns;
+        private volatile boolean mDone;
 
         private ResolveListener(@NonNull AdbMdns adbMdns) {
             mAdbMdns = adbMdns;
@@ -183,10 +206,12 @@ public class AdbMdns {
 
         @Override
         public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
+            mDone = true;
         }
 
         @Override
         public void onServiceResolved(NsdServiceInfo serviceInfo) {
+            mDone = true;
             mAdbMdns.onServiceResolved(serviceInfo);
         }
     }

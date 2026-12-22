@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PauseCircle
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SettingsEthernet
 import androidx.compose.material.icons.rounded.SignalCellularAlt
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Wifi
@@ -132,11 +133,14 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
 
-private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+/** Shizuku, or Shizuku+ which works the same way. */
+private val SHIZUKU_PACKAGES = listOf("moe.shizuku.privileged.api", "af.shizuku.plus.api")
 
 private data class Checks(
     val shizuku: ShizukuStatus,
     val helper: Boolean,
+    /** The helper isn't running, but AutoSwitch can start it over the local port when it's needed. */
+    val standby: Boolean,
     val fine: Boolean,
     val background: Boolean,
     val locationOn: Boolean,
@@ -144,9 +148,10 @@ private data class Checks(
     val notifications: Boolean,
 ) {
     companion object {
-        fun read(ctx: Context, helper: Boolean) = Checks(
+        fun read(ctx: Context, helper: Boolean, standby: Boolean) = Checks(
             shizuku = Shell.shizukuStatus(),
             helper = helper,
+            standby = standby,
             fine = Perms.fineLocation(ctx),
             background = Perms.backgroundLocation(ctx),
             locationOn = Perms.locationOn(ctx),
@@ -156,7 +161,7 @@ private data class Checks(
     }
 
     /** Something can run the switches: the built-in helper or Shizuku. */
-    val canSwitch get() = helper || shizuku == ShizukuStatus.READY
+    val canSwitch get() = helper || standby || shizuku == ShizukuStatus.READY
 
     val pending get() = listOf(
         canSwitch, fine, background, battery, notifications,
@@ -186,10 +191,14 @@ fun MainScreen(tick: Int) {
     val helperRunning by Helper.running.collectAsStateWithLifecycle()
     val adb by WirelessAdb.status.collectAsStateWithLifecycle()
     var localTick by remember { mutableIntStateOf(0) }
-    val checks = remember(tick, localTick, helperRunning) { Checks.read(ctx, helperRunning) }
+    val standby by WirelessAdb.standby.collectAsStateWithLifecycle()
+    val checks = remember(tick, localTick, helperRunning, standby) { Checks.read(ctx, helperRunning, standby) }
     var currentSsid by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(tick, localTick) {
-        if (Helper.ping(ctx) == null) WatcherService.instance?.poke() // starts it again if you're home
+        if (Helper.ping(ctx) == null) {
+            WirelessAdb.refreshStandby(ctx)
+            WatcherService.instance?.poke() // starts it again if you're home
+        }
         currentSsid = WifiHelper.snapshot(ctx).known.firstOrNull()
     }
     // Pairing finished in the background: refresh what the screen shows.
@@ -232,7 +241,7 @@ fun MainScreen(tick: Int) {
     val openShizuku: () -> Unit = {
         when (checks.shizuku) {
             ShizukuStatus.NOT_RUNNING -> {
-                val launch = ctx.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
+                val launch = SHIZUKU_PACKAGES.firstNotNullOfOrNull(ctx.packageManager::getLaunchIntentForPackage)
                 if (launch != null) ctx.startActivity(launch)
                 else toast("Shizuku isn't installed")
             }
@@ -267,7 +276,8 @@ fun MainScreen(tick: Int) {
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item {
+            // The keys keep your place when a card above appears or goes away.
+            item(key = "status") {
                 StatusCard(settings, state, sleeping, wifiOffAtHome) { on ->
                     if (on) Store.setPresence(Presence.UNKNOWN, "")
                     change(rearm = true) { it.copy(enabled = on) }
@@ -275,9 +285,10 @@ fun MainScreen(tick: Int) {
             }
 
             if (checks.pending > 0) {
-                item {
+                item(key = "setup") {
                     SetupCard(
                         checks = checks,
+                        paired = WirelessAdb.supported && WirelessAdb.paired(ctx),
                         onSwitching = {
                             when {
                                 checks.shizuku == ShizukuStatus.NO_PERMISSION -> openShizuku()
@@ -311,7 +322,7 @@ fun MainScreen(tick: Int) {
                 }
             }
 
-            item {
+            item(key = "networks") {
                 NetworksCard(
                     settings = settings,
                     currentSsid = currentSsid,
@@ -327,7 +338,7 @@ fun MainScreen(tick: Int) {
                 )
             }
 
-            item {
+            item(key = "triggers") {
                 TriggersCard(
                     settings = settings,
                     onWifiLeave = { on -> change(rearm = true) { it.copy(wifiLeaveEnabled = on) } },
@@ -359,7 +370,7 @@ fun MainScreen(tick: Int) {
                 )
             }
 
-            item {
+            item(key = "leave") {
                 ActionsCard(
                     title = "When I leave",
                     subtitle = "When you lose your Wi-Fi, or leave your place while Wi-Fi is off.",
@@ -377,7 +388,7 @@ fun MainScreen(tick: Int) {
                 )
             }
 
-            item {
+            item(key = "back") {
                 ActionsCard(
                     title = "When I'm back on my Wi-Fi",
                     subtitle = "Only reconnecting to your Wi-Fi counts, not entering the place.",
@@ -396,7 +407,7 @@ fun MainScreen(tick: Int) {
                 )
             }
 
-            item {
+            item(key = "sleep") {
                 SleepCard(
                     settings = settings,
                     onEnabled = { on -> change(rearm = true) { it.copy(sleepEnabled = on) } },
@@ -406,7 +417,7 @@ fun MainScreen(tick: Int) {
             }
 
             if (settings.sleepEnabled) {
-                item {
+                item(key = "bedtime") {
                     ActionsCard(
                         title = "At bedtime",
                         subtitle = "Switched when sleep time starts.",
@@ -423,7 +434,7 @@ fun MainScreen(tick: Int) {
                         },
                     )
                 }
-                item {
+                item(key = "wake") {
                     ActionsCard(
                         title = "When sleep time ends",
                         subtitle = "Then AutoSwitch checks where you are and applies your home or away switches.",
@@ -443,7 +454,7 @@ fun MainScreen(tick: Int) {
                 }
             }
 
-            item {
+            item(key = "switching") {
                 SwitchingCard(
                     checks = checks,
                     paired = remember(localTick, adb.phase, helperRunning) { WirelessAdb.paired(ctx) },
@@ -456,6 +467,7 @@ fun MainScreen(tick: Int) {
                         setUpHelper()
                     },
                     onPair = { code -> HelperSetupService.pair(ctx, code) },
+                    onLocalPort = { on -> WirelessAdb.setLocalPort(ctx, on) },
                     onStop = {
                         scope.launch {
                             WirelessAdb.stopHelper(ctx)
@@ -467,9 +479,9 @@ fun MainScreen(tick: Int) {
                 )
             }
 
-            item { ActivityCard(log, onClear = { Store.clearLog() }) }
+            item(key = "activity") { ActivityCard(log, onClear = { Store.clearLog() }) }
 
-            item {
+            item(key = "more") {
                 MoreCard(
                     notify = settings.notifyOnRun,
                     onNotify = { on ->
@@ -519,14 +531,16 @@ private fun SectionHeader(title: String, subtitle: String? = null, action: (@Com
 private val clearListItem @Composable get() = ListItemDefaults.colors(containerColor = Color.Transparent)
 
 @Composable
-private fun SwitchRow(icon: ImageVector, title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun SwitchRow(
+    icon: ImageVector, title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit, enabled: Boolean = true,
+) {
     ListItem(
-        modifier = Modifier.clickable { onChange(!checked) },
+        modifier = Modifier.clickable(enabled = enabled) { onChange(!checked) },
         colors = clearListItem,
         leadingContent = { Icon(icon, null) },
         headlineContent = { Text(title) },
         supportingContent = { Text(subtitle) },
-        trailingContent = { Switch(checked = checked, onCheckedChange = onChange) },
+        trailingContent = { Switch(checked = checked, onCheckedChange = onChange, enabled = enabled) },
     )
 }
 
@@ -591,6 +605,7 @@ private fun timeAgo(t: Long): String =
 @Composable
 private fun SetupCard(
     checks: Checks,
+    paired: Boolean,
     onSwitching: () -> Unit,
     onFine: () -> Unit,
     onBackground: () -> Unit,
@@ -606,17 +621,20 @@ private fun SetupCard(
             title = when {
                 checks.shizuku == ShizukuStatus.NO_PERMISSION -> "Allow Shizuku access"
                 !WirelessAdb.supported -> "Start Shizuku"
+                paired -> "Start the built-in helper"
                 else -> "Let AutoSwitch switch things"
             },
             body = when {
                 checks.shizuku == ShizukuStatus.NO_PERMISSION -> "Shizuku is running. Allow AutoSwitch to use it."
                 !WirelessAdb.supported -> "Switches mobile data and Bluetooth for you."
+                paired -> "It's paired but not running, so AutoSwitch can't switch anything yet."
                 else -> "Pair the built-in helper with Wireless debugging once. No computer or other app needed. " +
                     "(Or use Shizuku, see \"How it switches\".)"
             },
             button = when {
                 checks.shizuku == ShizukuStatus.NO_PERMISSION -> "Allow"
                 !WirelessAdb.supported -> "Open"
+                paired -> "Start"
                 else -> "Set up"
             },
             onClick = onSwitching,
@@ -1211,6 +1229,7 @@ private fun SwitchingCard(
     onStart: () -> Unit,
     onPairAgain: () -> Unit,
     onPair: (String) -> Unit,
+    onLocalPort: (Boolean) -> Unit,
     onStop: () -> Unit,
     wirelessOn: Boolean,
     onShizuku: () -> Unit,
@@ -1218,6 +1237,7 @@ private fun SwitchingCard(
     val ctx = LocalContext.current
     val autoRestart = remember(checks, adb) { WirelessAdb.restartsItself(ctx) }
     val stopped = remember(checks, adb) { WirelessAdb.stoppedByYou(ctx) }
+    val localPort = remember(checks, adb) { WirelessAdb.localPortOn(ctx) }
     val busy = adb.phase == WirelessAdb.Phase.PAIRING || adb.phase == WirelessAdb.Phase.STARTING
     SectionCard {
         SectionHeader(
@@ -1237,6 +1257,7 @@ private fun SwitchingCard(
                             "Running. After a restart it starts again by itself when you're home on Wi-Fi."
                         checks.helper ->
                             "Running. After a restart, turn on Wireless debugging and tap Start."
+                        checks.standby -> "Ready. Your phone stopped it, so it starts again when something needs switching."
                         paired && stopped -> "You stopped it. Tap Start to run it again."
                         paired && autoRestart ->
                             "Paired, not running. It starts by itself when you're home on Wi-Fi, or tap Start."
@@ -1301,11 +1322,19 @@ private fun SwitchingCard(
                 }
             }
         }
-        if (WirelessAdb.supported && paired && !busy) {
+        // Greyed out rather than hidden while it's busy, so the page doesn't jump under your finger.
+        if (WirelessAdb.supported && paired) {
             Row(Modifier.padding(start = 44.dp)) {
-                TextButton(onClick = onPairAgain) { Text("Pair again") }
-                if (checks.helper) TextButton(onClick = onStop) { Text("Stop helper") }
+                TextButton(onClick = onPairAgain, enabled = !busy) { Text("Pair again") }
+                if (checks.helper || checks.standby) TextButton(onClick = onStop, enabled = !busy) { Text("Stop helper") }
             }
+            SwitchRow(
+                Icons.Rounded.SettingsEthernet, "Restart without Wi-Fi",
+                "For phones that keep stopping the helper, like OnePlus. Keeps a debugging port open until the phone restarts. " +
+                    "Others on your Wi-Fi can find that port, but can't use it unless you allow them, " +
+                    "so never accept a USB debugging request you didn't expect.",
+                localPort, onLocalPort, enabled = !busy,
+            )
         }
         HorizontalDivider(Modifier.padding(vertical = 4.dp, horizontal = 16.dp))
         ListItem(

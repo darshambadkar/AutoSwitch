@@ -43,15 +43,15 @@ object Shell {
     fun available() = Helper.running.value || shizukuStatus() == ShizukuStatus.READY
 
     /**
-     * Finds something that can run commands: the helper, then Shizuku. If neither is up and you're
-     * home on Wi-Fi, starts the helper (after a reboot, for example). [start] = false skips that.
+     * Finds something that can run commands: the helper, then Shizuku. If neither is up, starts the
+     * helper where that's possible: anywhere with the local port on, else home on Wi-Fi.
+     * [start] = false skips that.
      */
     suspend fun ready(start: Boolean = true): Switcher? {
         if (Helper.ping(ctx) != null) return Switcher.HELPER
         if (shizukuStatus() == ShizukuStatus.READY) return Switcher.SHIZUKU
         if (start && WirelessAdb.mayAutoStart(ctx)) {
-            val ok = runCatching { WirelessAdb.start(ctx) }.getOrDefault(false)
-            if (ok) return Switcher.HELPER
+            if (startHelper()) return Switcher.HELPER
         }
         // After a cold start Shizuku hands over its binder a moment later, so wait for it.
         val end = System.currentTimeMillis() + 6_000
@@ -63,9 +63,19 @@ object Shell {
         return if (s == ShizukuStatus.READY) Switcher.SHIZUKU else null
     }
 
+    private suspend fun startHelper() =
+        runCatching { WirelessAdb.start(ctx, wireless = WirelessAdb.homeOnWifi(ctx)) }.getOrDefault(false) ||
+            Helper.ping(ctx) != null
+
     /** Runs one of the [Commands]: through the helper if it's up, else through Shizuku. */
     suspend fun exec(cmd: List<String>, timeoutMs: Long = 8_000): ExecResult {
-        if (Helper.running.value) Helper.exec(ctx, cmd)?.let { return it }
+        if (Helper.running.value) {
+            Helper.exec(ctx, cmd)?.let { return it }
+            // Your phone ended the helper just now (an unlock can do that on some): start it and try once more.
+            if (shizukuStatus() != ShizukuStatus.READY && WirelessAdb.localPortOn(ctx) &&
+                WirelessAdb.mayAutoStart(ctx) && startHelper()
+            ) Helper.exec(ctx, cmd)?.let { return it }
+        }
         return shizukuExec(cmd, timeoutMs)
     }
 

@@ -20,3 +20,6 @@ Changes from upstream:
 - `libadb`: `AdbConnection.open` no longer misses a reply that arrives before
   it starts waiting, and no longer reports a command that finished quickly as
   rejected.
+- `libadb`: `AdbMdns` reports every port it finds on this phone. AutoSwitch
+  checks them itself, on 127.0.0.1 and on the phone's Wi-Fi address, and asks
+  again with the new `resolveNext()` when Android gives an old port.

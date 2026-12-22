@@ -1,5 +1,5 @@
 Built-in helper: no Shizuku needed on Android 11 and newer.
 • Pair once with Wireless debugging; the notification walks you through it.
-• After a restart it starts again by itself when you're home on your Wi-Fi (Android 13+), or as soon as you turn Wireless debugging on (Android 11 and 12).
-• If your phone stops the helper while you're home, AutoSwitch starts it again.
+• After a restart it starts by itself at home on Wi-Fi (Android 13+), or once you turn on Wireless debugging (Android 11 and 12).
+• New switch "Restart without Wi-Fi", for phones that keep stopping the helper (like OnePlus): it starts whenever it's needed, wherever you are.
 • Shizuku still works and is used if the helper isn't running.

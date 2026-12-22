@@ -12,6 +12,9 @@ import kotlinx.coroutines.sync.withLock
 object Engine {
     private val mutex = Mutex()
 
+    /** Where you were when nothing could switch, so it can be done once the helper is back. */
+    private var missed: Presence? = null
+
     /** You connected to one of your Wi-Fi networks. */
     suspend fun onReturn(ctx: Context, ssid: String) {
         mutex.withLock {
@@ -21,6 +24,7 @@ object Engine {
             Store.setPresence(Presence.HOME, ssid)
             if (prev != Presence.HOME) {
                 val results = Actions.run(s.returnActions)
+                missed = Presence.HOME.takeIf { results.any(ActionResult::notReady) }
                 report(ctx, s, "Back on $ssid", results, Notifications.ID_RETURN)
                 Notifications.cancel(ctx, Notifications.ID_LEAVE)
             }
@@ -40,9 +44,26 @@ object Engine {
             Geo.remove(ctx)
             Store.setWifiOffAtHome(false)
             val results = Actions.run(s.leaveActions)
+            missed = Presence.AWAY.takeIf { results.any(ActionResult::notReady) }
             report(ctx, s, reason, results, Notifications.ID_LEAVE)
             Notifications.cancel(ctx, Notifications.ID_RETURN)
             WatcherService.instance?.poke()
+        }
+    }
+
+    /** The helper just came up: does the switching that was missed, unless you've come or gone since. */
+    suspend fun catchUp(ctx: Context) {
+        mutex.withLock {
+            val where = missed ?: return
+            missed = null
+            val s = Store.settings.value
+            if (!s.enabled || Store.sleepActive.value || Store.state.value.presence != where) return
+            Notifications.cancel(ctx, Notifications.ID_PROBLEM)
+            if (where == Presence.HOME) {
+                report(ctx, s, "Switched for being home", Actions.run(s.returnActions), Notifications.ID_RETURN)
+            } else {
+                report(ctx, s, "Switched for being away", Actions.run(s.leaveActions), Notifications.ID_LEAVE)
+            }
         }
     }
 

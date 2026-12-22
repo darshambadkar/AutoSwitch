@@ -39,6 +39,7 @@
         <intent>
             <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
         </intent>
+        <package android:name="af.shizuku.plus.api" />
     </queries>
 
     <application

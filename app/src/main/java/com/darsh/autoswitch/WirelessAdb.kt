@@ -31,6 +31,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,6 +47,10 @@ import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import java.io.File
 import java.math.BigInteger
+import java.net.BindException
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
@@ -65,6 +70,9 @@ import java.util.concurrent.TimeUnit
  *  4. After a restart, on Android 13+ AutoSwitch switches Wireless debugging back on by itself the
  *     next time you're on your Wi-Fi and starts the helper again. On Android 11 and 12 Android
  *     doesn't allow that, so AutoSwitch asks you to turn Wireless debugging on.
+ *
+ * Some phones (OnePlus, for one) restart the ADB daemon each time they're unlocked, which ends the
+ * helper too. For those there's a local port (see [localPortOn]), the way Shizuku+ does it.
  */
 object WirelessAdb {
     enum class Phase { IDLE, WAITING, PAIRING, STARTING, READY, FAILED }
@@ -83,9 +91,11 @@ object WirelessAdb {
     class SetupError(msg: String) : Exception(msg)
 
     const val KEY_CODE = "code"
-    private const val HOST = "127.0.0.1" // adbd listens on every interface, so this works whatever the Wi-Fi address
+    private const val HOST = "127.0.0.1" // works on most phones, whatever the Wi-Fi address
     private const val ADB_WIFI = "adb_wifi_enabled"
     private const val ADB_TIMEOUT = "adb_allowed_connection_time"
+    private const val TRY_LOCAL = "Turn on \"Restart without Wi-Fi\" under How it switches if this keeps happening."
+    private val LOCAL_PORTS = 32_001..32_700 // below Android's range for outgoing connections, above the helper's own
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Mutex()
@@ -102,6 +112,7 @@ object WirelessAdb {
         init {
             setApi(Build.VERSION.SDK_INT)
             setTimeout(10, TimeUnit.SECONDS)
+            setThrowOnUnauthorised(true) // never raise Android's "Allow USB debugging?" prompt by ourselves
             val dir = File(ctx.noBackupFilesDir, "adb").apply { mkdirs() }
             val kf = File(dir, "key")
             val cf = File(dir, "cert")
@@ -165,21 +176,190 @@ object WirelessAdb {
         }
     }
 
+    // ---------------------------------------------------------------- the local port (Shizuku+ calls it TCP mode)
+
+    private val _standby = MutableStateFlow(false)
+
+    /** The helper isn't running, but the local port answers, so it can be started the moment it's needed. */
+    val standby = _standby.asStateFlow()
+
+    /**
+     * "Restart without Wi-Fi": adbd also listens on a plain port, which it keeps when it's restarted
+     * (until the phone itself restarts). AutoSwitch signs in there with the key it was paired with,
+     * so it can start the helper anywhere, in about a second. Android can't limit that port to the
+     * phone itself, so it's off unless you turn it on.
+     */
+    fun localPortOn(ctx: Context) = prefs(ctx).getBoolean("local", false)
+
+    private fun localPort(ctx: Context) = prefs(ctx).getInt("local_port", 0)
+
+    private suspend fun answers(port: Int, host: String = HOST): Boolean = withContext(Dispatchers.IO) {
+        port > 0 && runCatching { Socket().use { it.connect(InetSocketAddress(host, port), 1_000) } }.isSuccess
+    }
+
+    /** Whether the helper can be started over the local port. Waits a moment in case adbd is just restarting. */
+    private suspend fun localReady(ctx: Context): Boolean {
+        if (!localPortOn(ctx) || localPort(ctx) <= 0) return false
+        repeat(4) {
+            if (it > 0) delay(750)
+            if (answers(localPort(ctx))) return true
+        }
+        return false
+    }
+
+    suspend fun refreshStandby(ctx: Context) {
+        _standby.value = supported && paired(ctx) && !stoppedByYou(ctx) && localReady(ctx)
+    }
+
+    /** After your phone ended the helper: checks AutoSwitch can still sign in, without starting anything. */
+    private suspend fun signsInLocally(ctx: Context): Boolean = lock.withLock {
+        val mg = mgr(ctx)
+        val ok = connectLocal(ctx, mg)
+        if (ok) runCatching { explainStops(ctx, mg) }
+        runCatching { mg.disconnect() }
+        ok
+    }
+
+    /**
+     * Looks once for the usual reason a phone keeps stopping the helper. With a "Default USB
+     * configuration" other than charging, Android changes the USB mode at every unlock, and stops
+     * adbd (and everything started through it) to do so.
+     */
+    private suspend fun explainStops(ctx: Context, mg: Manager) {
+        val p = prefs(ctx)
+        if (!p.getBoolean("was_stopped", false) || p.getBoolean("told_usb", false)) return
+        p.edit().putBoolean("told_usb", true).apply()
+        // Android only prints this line when something is chosen there.
+        val usb = exec(mg, "dumpsys usb 2>/dev/null | grep -m1 screen_unlocked_functions", 8_000)
+        if (!usb.contains("screen_unlocked_functions")) return
+        Store.log(
+            "Why your phone stops the helper",
+            "Each time you unlock it, your phone changes its USB mode, and that ends the helper (and Shizuku). To stop that, open " +
+                "Developer options, Default USB configuration, and pick \"No data transfer\" or \"Charging only\". " +
+                "You can still choose file transfer when you plug in a cable.",
+            ok = false,
+        )
+    }
+
+    private suspend fun connectLocal(ctx: Context, mg: Manager): Boolean =
+        localPortOn(ctx) && answers(localPort(ctx)) && runCatching { tryConnect(mg, localPort(ctx)) }.getOrDefault(false)
+
+    /** Sends adbd a request it answers by restarting itself, which also drops this connection. */
+    private suspend fun restartAdbd(mg: Manager, request: String) {
+        val job = scope.async { runCatching { mg.openStream(request).use { it.openInputStream().readBytes() } } }
+        withTimeoutOrNull(5_000) { job.await() }
+        runCatching { mg.disconnect() }
+    }
+
+    /** Connected over Wireless debugging: opens the local port and moves the connection there. False if it didn't open. */
+    private suspend fun openLocalPort(ctx: Context, mg: Manager): Boolean {
+        val p = prefs(ctx)
+        val open = exec(mg, "getprop service.adb.tcp.port").trim().toIntOrNull() ?: 0
+        if (open > 0) {
+            // Already open: by us, or by another app such as Shizuku+. Share it, as changing it would stop theirs.
+            if (open != localPort(ctx)) p.edit().putInt("local_port", open).putBoolean("local_ours", false).apply()
+            return true
+        }
+        val port = localPort(ctx).takeIf { it > 0 } ?: LOCAL_PORTS.random()
+        p.edit().putInt("local_port", port).putBoolean("local_ours", true).apply()
+        restartAdbd(mg, "tcpip:$port")
+        connectError = ""
+        repeat(20) {
+            delay(500)
+            if (connectLocal(ctx, mg)) return true
+        }
+        p.edit().remove("local_port").apply() // something else may be using it, so pick another next time
+        return false
+    }
+
+    /** The "Restart without Wi-Fi" switch. Restarts the helper, as changing the port restarts adbd. */
+    fun setLocalPort(ctx: Context, on: Boolean) = scope.launch {
+        val app = ctx.applicationContext
+        if (on && !onWifi(app)) {
+            _status.value = Status(Phase.FAILED, "Connect to your Wi-Fi first. After that it works without Wi-Fi.")
+            return@launch
+        }
+        _status.value = Status(Phase.STARTING, if (on) "Opening the local port…" else "Closing the local port…")
+        changingPort = true
+        try {
+            changeLocalPort(app, on)
+        } finally {
+            changingPort = false
+        }
+    }
+
+    /** The helper ends while the port changes. That's expected, so [helperGone] stays out of it. */
+    @Volatile private var changingPort = false
+
+    private suspend fun changeLocalPort(app: Context, on: Boolean) {
+        val p = prefs(app)
+        if (on) {
+            p.edit().putBoolean("local", true).apply()
+        } else {
+            // Leave the port alone if another app opened it.
+            if (p.getBoolean("local_ours", false)) lock.withLock {
+                val mg = mgr(app)
+                if (connectLocal(app, mg)) restartAdbd(mg, "usb:")
+            }
+            p.edit().remove("local").remove("local_port").remove("local_ours").apply()
+            _standby.value = false
+            delay(2_000)
+            if (Helper.ping(app) == null && !onWifi(app)) {
+                _status.value = Status(Phase.IDLE)
+                return
+            }
+        }
+        startFromUi(app).join()
+    }
+
     // ---------------------------------------------------------------- talking to adbd
 
-    private suspend fun discover(ctx: Context, type: String, ms: Long): Int? {
-        val found = CompletableDeferred<Int>()
-        val mdns = AdbMdns(ctx, type) { host, port -> if (host != null && port > 0) found.complete(port) }
+    private class Found(val host: String, val port: Int)
+
+    /**
+     * Finds where Wireless debugging listens. For about two minutes Android can answer with an old port,
+     * so each answer is checked, and AutoSwitch keeps asking until one really answers.
+     */
+    private suspend fun discover(ctx: Context, type: String, ms: Long): Found? {
+        val seen = Channel<Found>(Channel.UNLIMITED)
+        val mdns = AdbMdns(ctx, type) { host, port ->
+            if (host != null && port > 0) seen.trySend(Found(host.hostAddress ?: HOST, port))
+        }
         mdns.start()
-        return try {
-            withTimeoutOrNull(ms) { found.await() }
+        try {
+            return withTimeoutOrNull(ms) {
+                var found: Found? = null
+                while (found == null) {
+                    val answer = withTimeoutOrNull(1_500) { seen.receive() }
+                    if (answer != null) found = check(type, answer)
+                    if (found == null) {
+                        if (answer != null) delay(1_000)
+                        mdns.resolveNext()
+                    }
+                }
+                found
+            }
         } finally {
             runCatching { mdns.stop() }
         }
     }
 
-    private fun tryConnect(mg: Manager, port: Int): Boolean = try {
-        mg.connect(HOST, port) || mg.isConnected
+    /** Some phones only listen on their Wi-Fi address, so that's tried after 127.0.0.1. Null if neither answers. */
+    private suspend fun check(type: String, f: Found): Found? {
+        for (host in listOf(HOST, f.host).distinct()) {
+            // The pairing screen closes after any connection, so for that one only see if the port is taken.
+            val there = if (type == AdbMdns.SERVICE_TYPE_TLS_PAIRING) taken(host, f.port) else answers(f.port, host)
+            if (there) return Found(host, f.port)
+        }
+        return null
+    }
+
+    private suspend fun taken(host: String, port: Int): Boolean = withContext(Dispatchers.IO) {
+        runCatching { ServerSocket().use { it.bind(InetSocketAddress(host, port), 1) } }.exceptionOrNull() is BindException
+    }
+
+    private fun tryConnect(mg: Manager, port: Int, host: String = HOST): Boolean = try {
+        mg.connect(host, port) || mg.isConnected
     } catch (e: AdbPairingRequiredException) {
         throw e
     } catch (e: Exception) {
@@ -191,15 +371,18 @@ object WirelessAdb {
     private var connectError = ""
 
     /**
-     * Connects to adbd: the last known port first, then mDNS, switching Wireless debugging on where
-     * Android allows it. Returns true if AutoSwitch switched it on (so it can switch it off again).
+     * Connects to adbd: the local port first (if it's on), then the last known port, then mDNS,
+     * switching Wireless debugging on where Android allows it. Returns true if AutoSwitch switched
+     * it on (so it can switch it off again). [wireless] = false only tries the local port.
      */
-    private suspend fun connect(ctx: Context, mg: Manager): Boolean {
+    private suspend fun connect(ctx: Context, mg: Manager, wireless: Boolean): Boolean {
         if (mg.isConnected) return false
+        if (connectLocal(ctx, mg)) return false
+        if (!wireless) throw SetupError("The local port didn't let AutoSwitch in. The helper starts again when you're back on your Wi-Fi.")
         val p = prefs(ctx)
         val last = p.getInt("port", 0)
         // Forgotten pairings are handled below, where we know it's really Wireless debugging answering.
-        if (last > 0 && runCatching { tryConnect(mg, last) }.getOrDefault(false)) return false
+        if (last > 0 && runCatching { tryConnect(mg, last, p.getString("host", HOST) ?: HOST) }.getOrDefault(false)) return false
         if (!onWifi(ctx)) throw NoWifiError()
         if (!devOptions(ctx)) throw SetupError("Developer options are off. Turn them on, then try again.")
 
@@ -226,25 +409,25 @@ object WirelessAdb {
         connectError = ""
         for (attempt in 1..3) {
             // Just switched on: Android may ask to allow this network, so give that time.
-            var port = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, if (wasOn || attempt > 1) 15_000 else 30_000)
-            if (port == null && toggle && wasOn) {
+            var at = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, if (wasOn || attempt > 1) 15_000 else 30_000)
+            if (at == null && toggle && wasOn) {
                 // On but silent (Wi-Fi changed, adbd stuck): restart it once.
                 runCatching {
                     Settings.Global.putInt(cr, ADB_WIFI, 0)
                     delay(1_500)
                     Settings.Global.putInt(cr, ADB_WIFI, 1)
                 }
-                port = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, 15_000)
+                at = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, 15_000)
             }
-            if (port == null) break
+            if (at == null) break
             val ok = try {
-                tryConnect(mg, port)
+                tryConnect(mg, at.port, at.host)
             } catch (_: AdbPairingRequiredException) {
                 p.edit().putBoolean("paired", false).apply()
                 throw SetupError("This phone forgot AutoSwitch. Pair it again.")
             }
             if (ok) {
-                p.edit().putInt("port", port).apply()
+                p.edit().putInt("port", at.port).putString("host", at.host).apply()
                 return !wasOn
             }
             if (attempt < 3) delay(3_000)
@@ -271,21 +454,22 @@ object WirelessAdb {
     // ---------------------------------------------------------------- the helper
 
     /**
-     * Makes sure the helper is running, starting it over Wireless debugging if needed.
-     * Callers at the same time share one attempt.
+     * Makes sure the helper is running, starting it over the local port or Wireless debugging if
+     * needed ([wireless] = false: only the local port). Callers at the same time share one attempt.
      */
-    suspend fun start(ctx: Context): Boolean {
+    suspend fun start(ctx: Context, wireless: Boolean = true): Boolean {
         val app = ctx.applicationContext
         val job = synchronized(this) {
-            inFlight?.takeIf { it.isActive } ?: scope.async { lock.withLock { doStart(app) } }.also { inFlight = it }
+            inFlight?.takeIf { it.isActive } ?: scope.async { lock.withLock { doStart(app, wireless) } }.also { inFlight = it }
         }
         return job.await()
     }
 
-    private suspend fun doStart(ctx: Context): Boolean {
+    private suspend fun doStart(ctx: Context, wireless: Boolean): Boolean {
         val running = Helper.ping(ctx)
-        if (running != null && running >= Wire.VERSION) {
-            keepWatch(ctx)
+        // With the local port on but not open yet, carry on: opening it ends the helper, so it's started again.
+        if (running != null && running >= Wire.VERSION && (!localPortOn(ctx) || answers(localPort(ctx)))) {
+            up(ctx)
             return true
         }
         if (!supported) throw SetupError("The built-in helper needs Android 11 or newer.")
@@ -299,15 +483,30 @@ object WirelessAdb {
         var switchedOn = false
         var started = false
         try {
-            switchedOn = connect(ctx, mg)
+            switchedOn = connect(ctx, mg, wireless)
             try {
                 if (!canToggle(ctx)) {
                     val said = exec(mg, "pm grant ${ctx.packageName} ${Manifest.permission.WRITE_SECURE_SETTINGS} 2>&1")
                     if (!canToggle(ctx)) permissionRefused(ctx, said)
                 }
                 keepAdbAlive(ctx, mg)
+                if (localPortOn(ctx) && !openLocalPort(ctx, mg)) {
+                    Store.log(
+                        "The local port didn't open",
+                        "The helper works without it for now. AutoSwitch tries again when it next starts the helper. $connectError".trim(),
+                        ok = false,
+                    )
+                    switchedOn = connect(ctx, mg, wireless) || switchedOn
+                }
                 for (attempt in 1..2) {
-                    val said = exec(mg, Helper.launchCommand(ctx), 45_000).trim()
+                    val said = try {
+                        exec(mg, Helper.launchCommand(ctx), 45_000).trim()
+                    } catch (e: SetupError) {
+                        // A very busy phone can take longer than that, or drop the connection, and still start it.
+                        if (!waitForHelper(ctx)) throw e
+                        started = true
+                        break
+                    }
                     val pid = Regex("pid=(\\d+) (running|stopped)").find(said)
                     if (pid?.groupValues?.get(2) != "stopped" && waitForHelper(ctx)) {
                         started = true
@@ -325,11 +524,12 @@ object WirelessAdb {
                     )
                     if (attempt == 1) Helper.newPort(ctx)
                 }
+                if (started) runCatching { explainStops(ctx, mg) }
             } finally {
                 runCatching { mg.disconnect() }
             }
             if (!started) throw SetupError("The helper didn't start. See Activity for why, or use Shizuku.")
-            keepWatch(ctx)
+            up(ctx)
             return true
         } finally {
             // Leave Wireless debugging as it was. With USB debugging kept on, a running helper doesn't need it.
@@ -366,10 +566,16 @@ object WirelessAdb {
         return false
     }
 
-    /** Whether AutoSwitch may start the helper by itself right now (it isn't running, and you're home on Wi-Fi). */
-    fun mayAutoStart(ctx: Context): Boolean =
-        supported && paired(ctx) && !stoppedByYou(ctx) && onWifi(ctx) && Store.state.value.presence == Presence.HOME &&
-            System.currentTimeMillis() - lastAutoFail > 5 * 60_000
+    /** Home on Wi-Fi: the only place AutoSwitch switches Wireless debugging on by itself. */
+    fun homeOnWifi(ctx: Context) = onWifi(ctx) && Store.state.value.presence == Presence.HOME
+
+    /**
+     * Whether AutoSwitch may start the helper by itself right now: anywhere if the local port answers,
+     * otherwise when you're home on Wi-Fi.
+     */
+    suspend fun mayAutoStart(ctx: Context): Boolean =
+        supported && paired(ctx) && !stoppedByYou(ctx) &&
+            (localReady(ctx) || (homeOnWifi(ctx) && System.currentTimeMillis() - lastAutoFail > 5 * 60_000))
 
     /** Whether AutoSwitch can start the helper after a restart without you switching anything on. */
     fun restartsItself(ctx: Context) = canSwitchOnItself && canToggle(ctx)
@@ -379,7 +585,14 @@ object WirelessAdb {
     /** The Stop button: stays stopped until you tap Start or pair again. */
     suspend fun stopHelper(ctx: Context) {
         prefs(ctx).edit().putBoolean("stopped", true).apply()
+        _standby.value = false
         Helper.stop(ctx)
+    }
+
+    /** The helper is running: hear about it if it dies, and do any switching that was missed. */
+    private fun up(ctx: Context) {
+        keepWatch(ctx)
+        scope.launch { Engine.catchUp(ctx) }
     }
 
     private fun keepWatch(ctx: Context) = Helper.watch(ctx) { helperGone(ctx) }
@@ -394,7 +607,20 @@ object WirelessAdb {
                 keepWatch(ctx)
                 return@launch
             }
-            if (inFlight?.isActive == true || stoppedByYou(ctx) || !paired(ctx)) return@launch
+            if (changingPort || inFlight?.isActive == true || stoppedByYou(ctx) || !paired(ctx)) return@launch
+            prefs(ctx).edit().putBoolean("was_stopped", true).apply()
+            if (localPortOn(ctx)) {
+                // Nothing to do but check: it's started over the local port once something needs switching,
+                // which costs far less battery than starting it after every unlock.
+                repeat(8) {
+                    delay(2_000)
+                    if (signsInLocally(ctx)) {
+                        _standby.value = true
+                        return@launch
+                    }
+                }
+                _standby.value = false
+            }
             // Off or asleep: the watcher checks the helper when it starts again.
             if (WatcherService.instance == null) return@launch
             val now = System.currentTimeMillis()
@@ -406,14 +632,18 @@ object WirelessAdb {
             when {
                 tooOften -> Store.log(
                     "Your phone keeps stopping the helper",
-                    "AutoSwitch tries again next time your Wi-Fi connects. Setting AutoSwitch's battery use to Unrestricted can help.",
+                    "AutoSwitch tries again next time your Wi-Fi connects. " + if (localPortOn(ctx)) "" else TRY_LOCAL,
                     ok = false,
                 )
-                mayAutoStart(ctx) -> {
+                homeOnWifi(ctx) && mayAutoStart(ctx) -> {
                     Store.log("Your phone stopped the helper", "Starting it again.")
                     autoStart(ctx)
                 }
-                else -> Store.log("Your phone stopped the helper", "It starts again when you're back on your Wi-Fi.", ok = false)
+                else -> Store.log(
+                    "Your phone stopped the helper",
+                    "It starts again when you're back on your Wi-Fi. " + if (localPortOn(ctx)) "" else TRY_LOCAL,
+                    ok = false,
+                )
             }
         }
     }
@@ -429,10 +659,14 @@ object WirelessAdb {
         if (!byUser && System.currentTimeMillis() - lastAutoFail < 5 * 60_000) return
         scope.launch {
             val v = Helper.ping(app)
-            if (v != null && v >= Wire.VERSION) { // already up (AutoSwitch itself had restarted)
-                keepWatch(app)
+            // Already up (AutoSwitch itself had restarted). Unless the local port still has to be opened.
+            if (v != null && v >= Wire.VERSION && (!localPortOn(app) || answers(localPort(app)))) {
+                up(app)
                 return@launch
             }
+            // Nothing needs switching right now, so being able to start it is enough.
+            if (_standby.value && !byUser && signsInLocally(app)) return@launch
+            _standby.value = false
             val err = runCatching { start(app) }.exceptionOrNull()
             if (err == null && Helper.running.value) {
                 autoRetries = 0
@@ -441,7 +675,10 @@ object WirelessAdb {
                 return@launch
             }
             lastAutoFail = System.currentTimeMillis()
-            if (Helper.ping(app) != null) return@launch // couldn't update it, but the older one still works
+            if (Helper.ping(app) != null) { // couldn't update it (the older one still works), or it was just slow
+                up(app)
+                return@launch
+            }
             val needsYou = !wirelessOn(app) && !restartsItself(app)
             if (!needsYou) retryLater(app)
             if (Shell.shizukuStatus() == ShizukuStatus.READY) return@launch
@@ -468,7 +705,7 @@ object WirelessAdb {
         autoRetries++
         scope.launch {
             delay(5 * 60_000 + 5_000)
-            if (WatcherService.instance != null && !Helper.watched && mayAutoStart(ctx)) autoStart(ctx)
+            if (WatcherService.instance != null && !Helper.watched && homeOnWifi(ctx) && mayAutoStart(ctx)) autoStart(ctx)
         }
     }
 
@@ -491,7 +728,13 @@ object WirelessAdb {
 
     /** Forgets the pairing. The phone may still list "AutoSwitch" under paired devices; you can remove it there. */
     fun forget(ctx: Context) {
-        prefs(ctx).edit().clear().apply()
+        // The local port stays as you set it: it may still be open, and works again after pairing.
+        val p = prefs(ctx)
+        val local = p.getBoolean("local", false)
+        val port = localPort(ctx)
+        val ours = p.getBoolean("local_ours", false)
+        p.edit().clear().putBoolean("local", local).putInt("local_port", port).putBoolean("local_ours", ours).apply()
+        _standby.value = false
         File(ctx.noBackupFilesDir, "adb").deleteRecursively()
         m = null
         _status.value = Status()
@@ -586,14 +829,14 @@ object WirelessAdb {
         _status.value = Status(Phase.PAIRING, "Pairing…")
         post(ctx, "Pairing…", "Keep the pairing code on screen for a moment.", quiet = true)
         try {
-            val port = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_PAIRING, 10_000)
+            val at = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_PAIRING, 15_000)
                 ?: throw SetupError("Couldn't find the pairing code screen. Open \"Pair device with pairing code\" and try again.")
             if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
                 // Android 11 has no public API for the TLS key export pairing needs (12+ does).
                 runCatching { HiddenApiBypass.addHiddenApiExemptions("Lcom/android/org/conscrypt/") }
             }
             try {
-                mgr(ctx).pair(HOST, port, code)
+                mgr(ctx).pair(at.host, at.port, code)
             } catch (e: Exception) {
                 Store.log("Pairing failed", describe(e), ok = false)
                 throw SetupError(

@@ -76,6 +76,21 @@ After a restart:
 If your phone stops the helper while you're home on your Wi-Fi, AutoSwitch notices straight away and
 starts it again the same way.
 
+**If your phone keeps stopping it** (some, such as OnePlus phones, can do that each time you unlock them), turn on
+**Restart without Wi-Fi** under **How it switches**. It works like TCP mode in
+[Shizuku+](https://github.com/thejaustin/ShizukuPlus): Android's debugging service also listens on a
+second port, which stays open until the phone restarts. AutoSwitch signs in there with the key it was
+paired with and starts the helper just before something needs switching, wherever you are. Between
+switches nothing runs, so it doesn't cost battery.
+
+Android can't limit that port to the phone itself, so other devices on the same Wi-Fi can find it. They
+can't use it unless you accept a USB debugging request from them, so never accept one you didn't expect.
+That's why it's off until you turn it on. Turning it off closes the port again.
+
+It's also worth a look at **Default USB configuration** in Developer options. If it's set to anything
+other than **No data transfer** (or **Charging only**), Android changes the USB mode at every unlock,
+and that can restart the debugging service.
+
 If the helper doesn't start, the **Activity** list says why. On **OPPO, realme and OnePlus**, turn on
 **Disable permission monitoring** in Developer options first; on **Xiaomi**, turn on **USB debugging
 (Security settings)**. Without that, those phones stop AutoSwitch from restarting the helper by itself.
