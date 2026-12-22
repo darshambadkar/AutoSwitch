@@ -337,7 +337,7 @@ object WirelessAdb {
         Store.log(
             "The helper can't restart by itself yet",
             "Your phone stops ADB from giving permissions. In Developer options turn on \"Disable permission monitoring\" " +
-                "(OPPO, realme, OnePlus) or \"USB debugging (Security settings)\" (Xiaomi), then tap Pair again. " +
+                "(OPPO, realme, OnePlus) or \"USB debugging (Security settings)\" (Xiaomi). Then under How it switches tap Stop helper, then Start. " +
                 said.trim().lineSequence().firstOrNull { it.contains("Exception") }.orEmpty().take(200),
             ok = false,
         )
@@ -357,7 +357,10 @@ object WirelessAdb {
         supported && paired(ctx) && !stoppedByYou(ctx) && onWifi(ctx) && Store.state.value.presence == Presence.HOME &&
             System.currentTimeMillis() - lastAutoFail > 5 * 60_000
 
-    private fun stoppedByYou(ctx: Context) = prefs(ctx).getBoolean("stopped", false)
+    /** Whether AutoSwitch can start the helper after a restart without you switching anything on. */
+    fun restartsItself(ctx: Context) = canSwitchOnItself && canToggle(ctx)
+
+    fun stoppedByYou(ctx: Context) = prefs(ctx).getBoolean("stopped", false)
 
     /** The Stop button: stays stopped until you tap Start or pair again. */
     suspend fun stopHelper(ctx: Context) {
@@ -431,10 +434,10 @@ object WirelessAdb {
             p.edit().putInt("told_boot", boot).apply()
             val why = err?.message ?: "It didn't start."
             Store.log("Built-in helper isn't running", why, ok = false)
-            val needsYou = !wirelessOn(app) && !(canSwitchOnItself && canToggle(app))
+            val needsYou = !wirelessOn(app) && !restartsItself(app)
             post(
                 app, "AutoSwitch can't switch yet",
-                if (needsYou) "After a restart, turn on Wireless debugging once. AutoSwitch starts its helper by itself as soon as it's on."
+                if (needsYou) "Its helper isn't running. Turn on Wireless debugging once, and AutoSwitch starts it by itself."
                 else "$why Tap to open AutoSwitch.",
                 open = if (needsYou) activity(app, wirelessDebugging()) else Notifications.openApp(app),
             )
@@ -599,7 +602,7 @@ object WirelessAdb {
     /** Starts the helper from a button press, showing progress in the app. */
     fun startFromUi(ctx: Context) = scope.launch {
         val app = ctx.applicationContext
-        prefs(app).edit().remove("stopped").apply()
+        prefs(app).edit().remove("stopped").remove("told_grant").apply()
         _status.value = Status(Phase.STARTING, "Starting the helper…")
         val err = runCatching { start(app) }.exceptionOrNull()
         _status.value = if (err == null) {

@@ -73,7 +73,12 @@ After a restart:
   reminds you once. Turn Wireless debugging on: AutoSwitch notices and starts the helper by itself.
   Then you can turn it off again.
 
-If the helper doesn't start, the **Activity** list says why.
+If your phone stops the helper while you're home on your Wi-Fi, AutoSwitch notices straight away and
+starts it again the same way.
+
+If the helper doesn't start, the **Activity** list says why. On **OPPO, realme and OnePlus**, turn on
+**Disable permission monitoring** in Developer options first; on **Xiaomi**, turn on **USB debugging
+(Security settings)**. Without that, those phones stop AutoSwitch from restarting the helper by itself.
 
 Like Shizuku, AutoSwitch keeps **USB debugging** on, so the helper isn't stopped when Wireless
 debugging switches itself off as you leave your Wi-Fi. It also stops Android from forgetting the

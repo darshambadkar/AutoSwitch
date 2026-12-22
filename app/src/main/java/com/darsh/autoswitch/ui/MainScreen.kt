@@ -1215,7 +1215,9 @@ private fun SwitchingCard(
     wirelessOn: Boolean,
     onShizuku: () -> Unit,
 ) {
-    val autoRestart = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val ctx = LocalContext.current
+    val autoRestart = remember(checks, adb) { WirelessAdb.restartsItself(ctx) }
+    val stopped = remember(checks, adb) { WirelessAdb.stoppedByYou(ctx) }
     val busy = adb.phase == WirelessAdb.Phase.PAIRING || adb.phase == WirelessAdb.Phase.STARTING
     SectionCard {
         SectionHeader(
@@ -1235,6 +1237,7 @@ private fun SwitchingCard(
                             "Running. After a restart it starts again by itself when you're home on Wi-Fi."
                         checks.helper ->
                             "Running. After a restart, turn on Wireless debugging and tap Start."
+                        paired && stopped -> "You stopped it. Tap Start to run it again."
                         paired && autoRestart ->
                             "Paired, not running. It starts by itself when you're home on Wi-Fi, or tap Start."
                         paired -> "Paired, not running. Turn on Wireless debugging, then tap Start."
