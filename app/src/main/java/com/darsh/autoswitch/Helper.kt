@@ -9,7 +9,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.IOException
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -59,7 +58,7 @@ object Helper {
 
     private fun call(ctx: Context, req: Wire.Request, readTimeoutMs: Int): Wire.Response? = try {
         Socket().use { s ->
-            s.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port(ctx)), 1_000)
+            s.connect(InetSocketAddress(Wire.LOOPBACK, port(ctx)), 1_000)
             s.soTimeout = readTimeoutMs
             Wire.call(s, secret(ctx), req)
         }
@@ -96,29 +95,35 @@ object Helper {
 
     /**
      * The shell command that starts the helper, run once over Wireless debugging. It stops any old
-     * copy, then starts a new one in its own session with no terminal, so it keeps running after
-     * the ADB connection closes. What the helper prints goes to [LOG], so a failed start can be
-     * explained.
+     * copy, starts a new one in its own session with no terminal, and stays until the helper says
+     * it's listening (or stops). Staying matters: when this shell ends, Android's debugging service
+     * ends whatever it started that hasn't moved to its own session yet, and a helper that was only
+     * just launched hasn't. After that the helper keeps running on its own.
+     *
+     * Prints "pid=N running" or "pid=N stopped", then what the helper printed (kept in [LOG]).
      */
     fun launchCommand(ctx: Context): String {
         val apk = ctx.applicationInfo.sourceDir
         require(!apk.contains('\'')) { "Unexpected APK path" }
         val main = HelperMain::class.java.name
-        // The subshell backgrounds the helper and exits at once, so the helper is handed to init.
-        val run = "(CLASSPATH='$apk' ${HelperMain.SECRET_ENV}='${secret(ctx)}' \$S app_process /system/bin " +
-            "--nice-name=${HelperMain.PROCESS_NAME} $main ${port(ctx)} </dev/null >\$L 2>&1 &)"
         return listOf(
-            "pkill -x ${HelperMain.PROCESS_NAME} 2>/dev/null",
+            // Match the command line: Android calls the process itself "main".
+            "pkill -f '^${HelperMain.PROCESS_NAME}' 2>/dev/null",
             "sleep 0.3",
             "cd /",
             "L=$LOG",
             "(: > \$L) 2>/dev/null || L=/dev/null",
-            "if command -v setsid >/dev/null 2>&1; then S=setsid; else S=nohup; fi",
-            run,
-            "echo started",
+            "S=setsid",
+            "command -v setsid >/dev/null 2>&1 || S=nohup",
+            "CLASSPATH='$apk' ${HelperMain.SECRET_ENV}='${secret(ctx)}' \$S app_process /system/bin " +
+                "--nice-name=${HelperMain.PROCESS_NAME} $main ${port(ctx)} </dev/null >\$L 2>&1 & P=\$!",
+            "i=0",
+            "while [ \$i -lt 60 ] && [ -d /proc/\$P ] && ! grep -q ${HelperMain.LISTENING} \$L; do sleep 0.25; i=\$((i+1)); done",
+            "if [ -d /proc/\$P ]; then echo \"pid=\$P running\"; else echo \"pid=\$P stopped\"; fi",
+            "tail -c 1000 \$L",
         ).joinToString("; ")
     }
 
-    /** Reads the end of [LOG] over Wireless debugging, to explain a helper that didn't start. */
-    const val READ_LOG = "tail -c 1500 $LOG 2>/dev/null"
+    /** What Android logged about the process [pid] (and no other), to explain a helper that didn't start. */
+    fun logcatCommand(pid: Int) = "logcat -d -v brief --pid=$pid '*:W' 2>/dev/null | grep -v '^-' | tail -n 8"
 }

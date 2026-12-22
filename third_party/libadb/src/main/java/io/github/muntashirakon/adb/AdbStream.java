@@ -50,6 +50,9 @@ public class AdbStream implements Closeable {
      */
     private volatile boolean mIsClosed;
 
+    /** AutoSwitch change: whether the peer accepted the OPEN (sent an OKAY), even if it has closed the stream since. */
+    private volatile boolean mAccepted;
+
     /** Whether the remote peer closed this stream. A peer close is normal EOF for readers. */
     private volatile boolean mClosedByPeer;
 
@@ -114,7 +117,13 @@ public class AdbStream implements Closeable {
      * Called by the connection thread to indicate the stream is okay to send data.
      */
     void readyForWrite() {
+        mAccepted = true;
         mWriteReady.set(true);
+    }
+
+    /** Whether the peer accepted the OPEN. */
+    boolean isAccepted() {
+        return mAccepted;
     }
 
     /**

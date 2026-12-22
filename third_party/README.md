@@ -17,3 +17,6 @@ Changes from upstream:
   so pairing doesn't need a hidden API there. (On Android 11 AutoSwitch uses
   [HiddenApiBypass](https://github.com/LSPosed/AndroidHiddenApiBypass),
   Apache-2.0, from Maven Central, as Shizuku does.)
+- `libadb`: `AdbConnection.open` no longer misses a reply that arrives before
+  it starts waiting, and no longer reports a command that finished quickly as
+  rejected.

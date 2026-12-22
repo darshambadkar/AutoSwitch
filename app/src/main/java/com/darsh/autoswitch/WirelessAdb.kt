@@ -152,11 +152,15 @@ object WirelessAdb {
      * when Wi-Fi drops and Wireless debugging switches itself off, and stop Android from forgetting
      * the pairing after 7 days without a connection.
      */
-    private fun keepAdbAlive(ctx: Context) {
-        if (!canToggle(ctx)) return
+    private suspend fun keepAdbAlive(ctx: Context, mg: Manager) {
         val cr = ctx.contentResolver
-        runCatching { Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1) }
-        runCatching { Settings.Global.putLong(cr, ADB_TIMEOUT, 0L) }
+        if (canToggle(ctx)) {
+            runCatching { Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1) }
+            runCatching { Settings.Global.putLong(cr, ADB_TIMEOUT, 0L) }
+        } else {
+            // AutoSwitch wasn't given the permission, but ADB itself may still be allowed to.
+            exec(mg, "settings put global ${Settings.Global.ADB_ENABLED} 1; settings put global $ADB_TIMEOUT 0")
+        }
     }
 
     // ---------------------------------------------------------------- talking to adbd
@@ -271,7 +275,7 @@ object WirelessAdb {
         // Keep the phone awake for the few seconds this takes, even with the screen off.
         val wake = ctx.getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoSwitch:helper")
-            .apply { setReferenceCounted(false); acquire(120_000) }
+            .apply { setReferenceCounted(false); acquire(170_000) }
         val mg = mgr(ctx)
         var switchedOn = false
         var started = false
@@ -279,18 +283,27 @@ object WirelessAdb {
             switchedOn = connect(ctx, mg)
             try {
                 if (!canToggle(ctx)) {
-                    exec(mg, "pm grant ${ctx.packageName} ${Manifest.permission.WRITE_SECURE_SETTINGS}")
+                    val said = exec(mg, "pm grant ${ctx.packageName} ${Manifest.permission.WRITE_SECURE_SETTINGS} 2>&1")
+                    if (!canToggle(ctx)) permissionRefused(ctx, said)
                 }
-                keepAdbAlive(ctx)
+                keepAdbAlive(ctx, mg)
                 for (attempt in 1..2) {
-                    exec(mg, Helper.launchCommand(ctx))
-                    if (waitForHelper(ctx)) {
+                    val said = exec(mg, Helper.launchCommand(ctx), 45_000).trim()
+                    val pid = Regex("pid=(\\d+) (running|stopped)").find(said)
+                    if (pid?.groupValues?.get(2) != "stopped" && waitForHelper(ctx)) {
                         started = true
                         break
                     }
                     // Say why in the activity log, then try once more on another port in case ours is taken.
-                    val log = runCatching { exec(mg, Helper.READ_LOG, 5_000) }.getOrNull()?.trim().orEmpty()
-                    Store.log("The helper didn't start", log.ifBlank { "It printed nothing." }.take(600), ok = false)
+                    val logged = pid?.groupValues?.get(1)?.toIntOrNull()?.let {
+                        runCatching { exec(mg, Helper.logcatCommand(it), 8_000) }.getOrNull()
+                    }
+                    Store.log(
+                        "The helper didn't start",
+                        "$said\n${logged.orEmpty()}".lines().filter(String::isNotBlank).joinToString("\n")
+                            .ifEmpty { "The start command printed nothing." }.take(1_500),
+                        ok = false,
+                    )
                     if (attempt == 1) Helper.newPort(ctx)
                 }
             } finally {
@@ -307,7 +320,24 @@ object WirelessAdb {
         }
     }
 
-    /** Waits up to 10 seconds for a freshly launched helper to answer. */
+    /**
+     * Some phones (OPPO, realme, OnePlus, Xiaomi) don't let ADB hand out permissions until a switch in
+     * Developer options is changed. The helper still works without it, but can't restart by itself.
+     */
+    private fun permissionRefused(ctx: Context, said: String) {
+        val p = prefs(ctx)
+        if (p.getBoolean("told_grant", false)) return
+        p.edit().putBoolean("told_grant", true).apply()
+        Store.log(
+            "The helper can't restart by itself yet",
+            "Your phone stops ADB from giving permissions. In Developer options turn on \"Disable permission monitoring\" " +
+                "(OPPO, realme, OnePlus) or \"USB debugging (Security settings)\" (Xiaomi), then tap Pair again. " +
+                said.trim().lineSequence().firstOrNull { it.contains("Exception") }.orEmpty().take(200),
+            ok = false,
+        )
+    }
+
+    /** Waits up to 10 seconds for a freshly launched helper to answer AutoSwitch. */
     private suspend fun waitForHelper(ctx: Context): Boolean {
         repeat(40) {
             delay(250)
