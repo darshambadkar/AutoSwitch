@@ -3,9 +3,14 @@
 package io.github.muntashirakon.adb.android;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
+import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -18,8 +23,13 @@ import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.SocketException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Automatic discovery of ADB daemons.
@@ -142,20 +152,43 @@ public class AdbMdns {
 
     private void onServiceResolved(NsdServiceInfo serviceInfo) {
         if (!mRunning) return;
-        try {
-            for (NetworkInterface networkInterface : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                for (InetAddress inetAddress : Collections.list(networkInterface.getInetAddresses())) {
-                    String inetHost = inetAddress.getHostAddress();
-                    // AutoSwitch: the caller checks the port (some phones only listen on the Wi-Fi address).
-                    if (Objects.equals(inetHost, serviceInfo.getHost().getHostAddress())) {
-                        mServiceName = serviceInfo.getServiceName();
-                        mAdbDaemonDiscoveredListener.onPortChanged(serviceInfo.getHost(), serviceInfo.getPort());
-                    }
-                }
+        // AutoSwitch: the caller checks the port (some phones only listen on the Wi-Fi address).
+        List<InetAddress> hosts = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) hosts.addAll(serviceInfo.getHostAddresses());
+        if (hosts.isEmpty() && serviceInfo.getHost() != null) hosts.add(serviceInfo.getHost());
+        Set<InetAddress> own = ownAddresses();
+        for (InetAddress host : hosts) {
+            if (host.isLoopbackAddress() || own.contains(host)) {
+                mServiceName = serviceInfo.getServiceName();
+                mAdbDaemonDiscoveredListener.onPortChanged(host, serviceInfo.getPort());
+                return;
             }
-        } catch (SocketException e) {
-            e.printStackTrace();
         }
+    }
+
+    /**
+     * AutoSwitch: this phone's addresses, asked in two ways as newer Android versions can leave some out in the
+     * background. Addresses are compared without the interface name Android may add to IPv6 ones.
+     */
+    private Set<InetAddress> ownAddresses() {
+        Set<InetAddress> own = new HashSet<>();
+        try {
+            ConnectivityManager cm = (ConnectivityManager) mContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            for (Network network : cm.getAllNetworks()) {
+                LinkProperties link = cm.getLinkProperties(network);
+                if (link == null) continue;
+                for (LinkAddress address : link.getLinkAddresses()) own.add(address.getAddress());
+            }
+        } catch (RuntimeException e) {
+            Log.w("AdbMdns", "No addresses from ConnectivityManager", e);
+        }
+        try {
+            Enumeration<NetworkInterface> all = NetworkInterface.getNetworkInterfaces();
+            while (all != null && all.hasMoreElements()) own.addAll(Collections.list(all.nextElement().getInetAddresses()));
+        } catch (SocketException | RuntimeException e) {
+            Log.w("AdbMdns", "No addresses from NetworkInterface", e);
+        }
+        return own;
     }
 
     private static class DiscoveryListener implements NsdManager.DiscoveryListener {

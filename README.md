@@ -80,8 +80,8 @@ starts it again the same way.
 **Restart without Wi-Fi** under **How it switches**. It works like TCP mode in
 [Shizuku+](https://github.com/thejaustin/ShizukuPlus): Android's debugging service also listens on a
 second port, which stays open until the phone restarts. AutoSwitch signs in there with the key it was
-paired with and starts the helper just before something needs switching, wherever you are. Between
-switches nothing runs, so it doesn't cost battery.
+paired with and starts the helper just before something needs switching, wherever you are. If your phone
+stopped the helper, it stays off until then, so this costs hardly any extra battery.
 
 Android can't limit that port to the phone itself, so other devices on the same Wi-Fi can find it. They
 can't use it unless you accept a USB debugging request from them, so never accept one you didn't expect.

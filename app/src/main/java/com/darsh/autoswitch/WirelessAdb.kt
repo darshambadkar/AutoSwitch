@@ -608,6 +608,7 @@ object WirelessAdb {
                 return@launch
             }
             if (changingPort || inFlight?.isActive == true || stoppedByYou(ctx) || !paired(ctx)) return@launch
+            if (_status.value.phase == Phase.READY) _status.value = Status(Phase.IDLE) // it said "The helper is running."
             prefs(ctx).edit().putBoolean("was_stopped", true).apply()
             if (localPortOn(ctx)) {
                 // Nothing to do but check: it's started over the local port once something needs switching,
