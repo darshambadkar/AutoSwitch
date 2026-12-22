@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,11 +13,11 @@ import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
@@ -406,8 +407,8 @@ object WirelessAdb {
 
     /**
      * Called by the Wi-Fi watcher when you're on your Wi-Fi, and when you switch Wireless debugging
-     * on ([byUser]). Restarts the helper after a reboot. Unless [byUser], gives up for 5 minutes
-     * after a failure. Tells you once per boot if it can't.
+     * on ([byUser]). Restarts the helper after a reboot. Unless [byUser], waits 5 minutes after a
+     * failure before trying again. Tells you once per boot if it can't.
      */
     fun autoStart(ctx: Context, byUser: Boolean = false) {
         val app = ctx.applicationContext
@@ -421,12 +422,15 @@ object WirelessAdb {
             }
             val err = runCatching { start(app) }.exceptionOrNull()
             if (err == null && Helper.running.value) {
+                autoRetries = 0
                 Store.log("Started the built-in helper", "Switching works again.")
                 Notifications.cancel(app, Notifications.ID_HELPER)
                 return@launch
             }
             lastAutoFail = System.currentTimeMillis()
             if (Helper.ping(app) != null) return@launch // couldn't update it, but the older one still works
+            val needsYou = !wirelessOn(app) && !restartsItself(app)
+            if (!needsYou) retryLater(app)
             if (Shell.shizukuStatus() == ShizukuStatus.READY) return@launch
             val boot = runCatching { Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT) }.getOrDefault(-1)
             val p = prefs(app)
@@ -434,13 +438,24 @@ object WirelessAdb {
             p.edit().putInt("told_boot", boot).apply()
             val why = err?.message ?: "It didn't start."
             Store.log("Built-in helper isn't running", why, ok = false)
-            val needsYou = !wirelessOn(app) && !restartsItself(app)
             post(
                 app, "AutoSwitch can't switch yet",
                 if (needsYou) "Its helper isn't running. Turn on Wireless debugging once, and AutoSwitch starts it by itself."
                 else "$why Tap to open AutoSwitch.",
-                open = if (needsYou) activity(app, wirelessDebugging()) else Notifications.openApp(app),
+                open = if (needsYou) activity(app, wirelessDebugging(app)) else Notifications.openApp(app),
             )
+        }
+    }
+
+    @Volatile private var autoRetries = 0
+
+    /** Tries a failed automatic start again, twice at most, in case Wi-Fi was just slow after a restart. */
+    private fun retryLater(ctx: Context) {
+        if (autoRetries >= 2) return
+        autoRetries++
+        scope.launch {
+            delay(5 * 60_000 + 5_000)
+            if (WatcherService.instance != null && !Helper.watched && mayAutoStart(ctx)) autoStart(ctx)
         }
     }
 
@@ -500,13 +515,28 @@ object WirelessAdb {
 
     private fun aboutPhone() = Intent(Settings.ACTION_DEVICE_INFO_SETTINGS).addFlags(FRESH)
 
-    private const val SCROLL_TO = ":settings:fragment_args_key"
-
-    /** Developer options, scrolled to Wireless debugging where the phone supports it. */
-    private fun wirelessDebugging() = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
-        .putExtra(SCROLL_TO, "toggle_adb_wireless")
-        .putExtra(":settings:show_fragment_args", Bundle().apply { putString(SCROLL_TO, "toggle_adb_wireless") })
-        .addFlags(FRESH)
+    /**
+     * The Wireless debugging page itself: the one its Quick Settings tile opens when you hold it.
+     * On phones without that shortcut, Developer options.
+     */
+    private fun wirelessDebugging(ctx: Context): Intent {
+        val settings = "com.android.settings"
+        val page = Intent(TileService.ACTION_QS_TILE_PREFERENCES)
+            .setPackage(settings)
+            .putExtra(
+                Intent.EXTRA_COMPONENT_NAME,
+                ComponentName(settings, "$settings.development.qstile.DevelopmentTiles\$WirelessDebugging"),
+            )
+            .addFlags(FRESH)
+        val found = runCatching {
+            ctx.packageManager.queryIntentActivities(page, 0).map { it.activityInfo }
+                .firstOrNull { it.exported && it.name.contains("DevelopmentSettingsDashboard") }
+        }.getOrNull()
+        if (found != null) return page.setClassName(found.packageName, found.name)
+        return Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+            .putExtra(":settings:fragment_args_key", "toggle_adb_wireless")
+            .addFlags(FRESH)
+    }
 
     private fun advance(ctx: Context, open: Boolean) {
         val phase = _status.value.phase
@@ -522,13 +552,13 @@ object WirelessAdb {
                 false,
             )
             !wirelessOn(ctx) -> Step(
-                wirelessDebugging(), "Step 2 of 3: turn on Wireless debugging",
-                "Tap here, open Wireless debugging and switch it on. Tick \"Always allow on this network\" and tap Allow.",
+                wirelessDebugging(ctx), "Step 2 of 3: turn on Wireless debugging",
+                "Tap here and switch on Wireless debugging (it's in Developer options). Tick \"Always allow on this network\" and tap Allow.",
                 false,
             )
             else -> Step(
-                wirelessDebugging(), "Step 3 of 3: pair AutoSwitch",
-                "In Wireless debugging tap \"Pair device with pairing code\", then tap Enter code here and type the 6 digits.",
+                wirelessDebugging(ctx), "Step 3 of 3: pair AutoSwitch",
+                "On the Wireless debugging page tap \"Pair device with pairing code\". Then tap Enter code here and type the 6 digits.",
                 true,
             )
         }
@@ -578,7 +608,7 @@ object WirelessAdb {
             _status.value = Status(Phase.FAILED, msg)
             post(
                 ctx, if (pairedNow) "Couldn't start the helper" else "Pairing didn't work", msg,
-                open = if (pairedNow) Notifications.openApp(ctx) else activity(ctx, wirelessDebugging()),
+                open = if (pairedNow) Notifications.openApp(ctx) else activity(ctx, wirelessDebugging(ctx)),
                 askCode = !pairedNow,
             )
         }

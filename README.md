@@ -58,8 +58,8 @@ ADB rights, then disconnects. The helper keeps running, even off Wi-Fi, until th
 1. Connect to Wi-Fi. In AutoSwitch tap **Set up** (in **Finish setting up** or **How it switches**).
 2. Follow the AutoSwitch notification. It moves on by itself as you go:
    - Turn on **Developer options**: Settings › About phone › tap **Build number** 7 times.
-   - Turn on **Wireless debugging** (Settings › System › Developer options). Tick **Always allow
-     on this network**.
+   - Turn on **Wireless debugging**. AutoSwitch opens its page for you (or Developer options, on
+     phones that don't allow that). Tick **Always allow on this network**.
    - Tap **Pair device with pairing code**. Pull down the notification shade, tap **Enter code** on
      the AutoSwitch notification and type the 6 digits. (Or put Settings and AutoSwitch in split
      screen and type the code in AutoSwitch.)

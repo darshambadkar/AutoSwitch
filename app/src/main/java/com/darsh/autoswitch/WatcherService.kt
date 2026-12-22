@@ -196,7 +196,9 @@ class WatcherService : Service() {
 
     private fun scheduleEvaluate() {
         main.removeCallbacks(evaluateRunnable)
-        val wait = graceUntil - SystemClock.elapsedRealtime()
+        // The grace is there so a slow Wi-Fi isn't taken for leaving. Once you're on your Wi-Fi there's nothing to wait for.
+        val home = trustedNow(Store.settings.value) != null
+        val wait = if (home) 0L else graceUntil - SystemClock.elapsedRealtime()
         if (wait > 0) main.postDelayed(evaluateRunnable, wait) else main.post(evaluateRunnable)
     }
 
