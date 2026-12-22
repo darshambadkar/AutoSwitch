@@ -23,7 +23,7 @@ import javax.crypto.spec.SecretKeySpec
  */
 object Wire {
     /** Bumped when the helper's behaviour changes, so the app knows to restart an older one. */
-    const val VERSION = 1
+    const val VERSION = 2
 
     /** 127.0.0.1, spelled out: Android's own "loopback address" is the IPv6 one, which some phones switch off. */
     val LOOPBACK: InetAddress = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))

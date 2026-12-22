@@ -12,6 +12,7 @@ import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -192,7 +193,8 @@ object WirelessAdb {
         if (mg.isConnected) return false
         val p = prefs(ctx)
         val last = p.getInt("port", 0)
-        if (last > 0 && tryConnect(mg, last)) return false
+        // Forgotten pairings are handled below, where we know it's really Wireless debugging answering.
+        if (last > 0 && runCatching { tryConnect(mg, last) }.getOrDefault(false)) return false
         if (!onWifi(ctx)) throw NoWifiError()
         if (!devOptions(ctx)) throw SetupError("Developer options are off. Turn them on, then try again.")
 
@@ -268,7 +270,10 @@ object WirelessAdb {
 
     private suspend fun doStart(ctx: Context): Boolean {
         val running = Helper.ping(ctx)
-        if (running != null && running >= Wire.VERSION) return true
+        if (running != null && running >= Wire.VERSION) {
+            keepWatch(ctx)
+            return true
+        }
         if (!supported) throw SetupError("The built-in helper needs Android 11 or newer.")
         if (!paired(ctx)) throw SetupError("Pair AutoSwitch with Wireless debugging first.")
 
@@ -310,6 +315,7 @@ object WirelessAdb {
                 runCatching { mg.disconnect() }
             }
             if (!started) throw SetupError("The helper didn't start. See Activity for why, or use Shizuku.")
+            keepWatch(ctx)
             return true
         } finally {
             // Leave Wireless debugging as it was. With USB debugging kept on, a running helper doesn't need it.
@@ -348,8 +354,52 @@ object WirelessAdb {
 
     /** Whether AutoSwitch may start the helper by itself right now (it isn't running, and you're home on Wi-Fi). */
     fun mayAutoStart(ctx: Context): Boolean =
-        supported && paired(ctx) && onWifi(ctx) && Store.state.value.presence == Presence.HOME &&
+        supported && paired(ctx) && !stoppedByYou(ctx) && onWifi(ctx) && Store.state.value.presence == Presence.HOME &&
             System.currentTimeMillis() - lastAutoFail > 5 * 60_000
+
+    private fun stoppedByYou(ctx: Context) = prefs(ctx).getBoolean("stopped", false)
+
+    /** The Stop button: stays stopped until you tap Start or pair again. */
+    suspend fun stopHelper(ctx: Context) {
+        prefs(ctx).edit().putBoolean("stopped", true).apply()
+        Helper.stop(ctx)
+    }
+
+    private fun keepWatch(ctx: Context) = Helper.watch(ctx) { helperGone(ctx) }
+
+    /** When the helper disappeared in the last hour, so a phone that keeps killing it can't make us loop. */
+    private val gone = ArrayDeque<Long>()
+
+    /** The helper just died (the phone stopped it, or it crashed). Start it again while you're still home. */
+    private fun helperGone(ctx: Context) {
+        scope.launch {
+            if (Helper.ping(ctx) != null) { // replaced by a newer one
+                keepWatch(ctx)
+                return@launch
+            }
+            if (inFlight?.isActive == true || stoppedByYou(ctx) || !paired(ctx)) return@launch
+            // Off or asleep: the watcher checks the helper when it starts again.
+            if (WatcherService.instance == null) return@launch
+            val now = System.currentTimeMillis()
+            val tooOften = synchronized(gone) {
+                gone.addLast(now)
+                gone.removeAll { now - it > 60 * 60_000 }
+                gone.size > 3
+            }
+            when {
+                tooOften -> Store.log(
+                    "Your phone keeps stopping the helper",
+                    "AutoSwitch tries again next time your Wi-Fi connects. Setting AutoSwitch's battery use to Unrestricted can help.",
+                    ok = false,
+                )
+                mayAutoStart(ctx) -> {
+                    Store.log("Your phone stopped the helper", "Starting it again.")
+                    autoStart(ctx)
+                }
+                else -> Store.log("Your phone stopped the helper", "It starts again when you're back on your Wi-Fi.", ok = false)
+            }
+        }
+    }
 
     /**
      * Called by the Wi-Fi watcher when you're on your Wi-Fi, and when you switch Wireless debugging
@@ -358,17 +408,22 @@ object WirelessAdb {
      */
     fun autoStart(ctx: Context, byUser: Boolean = false) {
         val app = ctx.applicationContext
-        if (!supported || !paired(app) || Helper.running.value || inFlight?.isActive == true) return
+        if (!supported || !paired(app) || stoppedByYou(app) || Helper.watched || inFlight?.isActive == true) return
         if (!byUser && System.currentTimeMillis() - lastAutoFail < 5 * 60_000) return
         scope.launch {
-            if (Helper.ping(app) != null) return@launch // already up (AutoSwitch itself had restarted)
+            val v = Helper.ping(app)
+            if (v != null && v >= Wire.VERSION) { // already up (AutoSwitch itself had restarted)
+                keepWatch(app)
+                return@launch
+            }
             val err = runCatching { start(app) }.exceptionOrNull()
             if (err == null && Helper.running.value) {
-                Store.log("Started the built-in helper", "Switching works again after the restart.")
+                Store.log("Started the built-in helper", "Switching works again.")
                 Notifications.cancel(app, Notifications.ID_HELPER)
                 return@launch
             }
             lastAutoFail = System.currentTimeMillis()
+            if (Helper.ping(app) != null) return@launch // couldn't update it, but the older one still works
             if (Shell.shizukuStatus() == ShizukuStatus.READY) return@launch
             val boot = runCatching { Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT) }.getOrDefault(-1)
             val p = prefs(app)
@@ -437,12 +492,18 @@ object WirelessAdb {
         observer = null
     }
 
-    private fun aboutPhone() = Intent(Settings.ACTION_DEVICE_INFO_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    // Clears any Settings page left open, which could otherwise come back instead of the one asked for.
+    private const val FRESH = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+
+    private fun aboutPhone() = Intent(Settings.ACTION_DEVICE_INFO_SETTINGS).addFlags(FRESH)
+
+    private const val SCROLL_TO = ":settings:fragment_args_key"
 
     /** Developer options, scrolled to Wireless debugging where the phone supports it. */
     private fun wirelessDebugging() = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
-        .putExtra(":settings:fragment_args_key", "toggle_adb_wireless")
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        .putExtra(SCROLL_TO, "toggle_adb_wireless")
+        .putExtra(":settings:show_fragment_args", Bundle().apply { putString(SCROLL_TO, "toggle_adb_wireless") })
+        .addFlags(FRESH)
 
     private fun advance(ctx: Context, open: Boolean) {
         val phase = _status.value.phase
@@ -494,7 +555,7 @@ object WirelessAdb {
                     else "Pairing failed (${e.javaClass.simpleName}). Try again, or use Shizuku.",
                 )
             }
-            prefs(ctx).edit().putBoolean("paired", true).remove("port").apply()
+            prefs(ctx).edit().putBoolean("paired", true).remove("port").remove("stopped").apply()
             stopSetup(ctx)
             _status.value = Status(Phase.STARTING, "Paired. Starting the helper…")
             post(ctx, "Paired", "Starting the helper…", quiet = true)
@@ -538,6 +599,7 @@ object WirelessAdb {
     /** Starts the helper from a button press, showing progress in the app. */
     fun startFromUi(ctx: Context) = scope.launch {
         val app = ctx.applicationContext
+        prefs(app).edit().remove("stopped").apply()
         _status.value = Status(Phase.STARTING, "Starting the helper…")
         val err = runCatching { start(app) }.exceptionOrNull()
         _status.value = if (err == null) {

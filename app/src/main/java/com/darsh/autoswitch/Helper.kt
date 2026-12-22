@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import kotlin.concurrent.thread
 
 /** Talks to AutoSwitch's own helper process (see [HelperMain]) over 127.0.0.1. */
 object Helper {
@@ -83,6 +84,38 @@ object Helper {
             null
         } else {
             ExecResult(r.code, r.out, r.err)
+        }
+    }
+
+    @Volatile private var watcher: Thread? = null
+
+    /** Whether we hold a connection to a helper that's alive right now (see [watch]). */
+    val watched get() = watcher?.isAlive == true
+
+    /**
+     * Keeps one silent connection open to the helper. Android closes it the moment the helper dies,
+     * and then [onGone] runs. Until that happens both ends just wait, so it uses no CPU.
+     */
+    @Synchronized
+    fun watch(ctx: Context, onGone: () -> Unit) {
+        if (watched) return
+        watcher = thread(isDaemon = true, name = "helper-watch") {
+            val held = try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(Wire.LOOPBACK, port(ctx)), 1_000)
+                    s.soTimeout = 5_000
+                    val ok = (Wire.call(s, secret(ctx), Wire.Request("watch"))?.code ?: -1) >= 0
+                    if (ok) {
+                        s.soTimeout = 0
+                        runCatching { s.getInputStream().read() }
+                    }
+                    ok
+                }
+            } catch (_: IOException) {
+                false
+            }
+            watcher = null
+            if (held) onGone()
         }
     }
 

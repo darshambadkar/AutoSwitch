@@ -118,6 +118,7 @@ import com.darsh.autoswitch.StateInfo
 import com.darsh.autoswitch.Store
 import com.darsh.autoswitch.Toggle
 import com.darsh.autoswitch.WifiHelper
+import com.darsh.autoswitch.WatcherService
 import com.darsh.autoswitch.WirelessAdb
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
@@ -188,7 +189,7 @@ fun MainScreen(tick: Int) {
     val checks = remember(tick, localTick, helperRunning) { Checks.read(ctx, helperRunning) }
     var currentSsid by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(tick, localTick) {
-        Helper.ping(ctx)
+        if (Helper.ping(ctx) == null) WatcherService.instance?.poke() // starts it again if you're home
         currentSsid = WifiHelper.snapshot(ctx).known.firstOrNull()
     }
     // Pairing finished in the background: refresh what the screen shows.
@@ -457,7 +458,7 @@ fun MainScreen(tick: Int) {
                     onPair = { code -> HelperSetupService.pair(ctx, code) },
                     onStop = {
                         scope.launch {
-                            Helper.stop(ctx)
+                            WirelessAdb.stopHelper(ctx)
                             toast("Helper stopped. Tap Start to run it again.")
                         }
                     },

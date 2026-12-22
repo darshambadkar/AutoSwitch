@@ -71,6 +71,7 @@ object HelperMain {
             }
             thread(isDaemon = true, name = "client") {
                 var leaving = false
+                var stay = false
                 socket.use { s ->
                     runCatching {
                         s.soTimeout = 15_000
@@ -80,12 +81,21 @@ object HelperMain {
                                 "exec" ->
                                     if (Commands.isAllowed(req.args)) runner(req.args)
                                     else Wire.Response(-2, "", "Not allowed")
+                                "watch" -> {
+                                    stay = true
+                                    Wire.Response(Wire.VERSION)
+                                }
                                 "exit" -> {
                                     leaving = true
                                     Wire.Response(0)
                                 }
                                 else -> Wire.Response(-3, "", "Unknown request")
                             }
+                        }
+                        // AutoSwitch keeps this open to notice if the helper dies. Just wait until it closes.
+                        if (stay) {
+                            s.soTimeout = 0
+                            s.getInputStream().read()
                         }
                     }
                 }
