@@ -182,9 +182,13 @@ object WirelessAdb {
         mg.connect(HOST, port) || mg.isConnected
     } catch (e: AdbPairingRequiredException) {
         throw e
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        connectError = describe(e)
         false
     }
+
+    /** Why the last connection attempt failed, for the activity log. */
+    private var connectError = ""
 
     /**
      * Connects to adbd: the last known port first, then mDNS, switching Wireless debugging on where
@@ -217,29 +221,38 @@ object WirelessAdb {
     private suspend fun findAndConnect(ctx: Context, mg: Manager, toggle: Boolean, wasOn: Boolean): Boolean {
         val cr = ctx.contentResolver
         val p = prefs(ctx)
-        // Just switched on: Android may ask to allow this network, so give that time.
-        var port = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, if (wasOn) 15_000 else 30_000)
-        if (port == null && toggle && wasOn) {
-            // On but silent (Wi-Fi changed, adbd stuck): restart it once.
-            runCatching {
-                Settings.Global.putInt(cr, ADB_WIFI, 0)
-                delay(1_500)
-                Settings.Global.putInt(cr, ADB_WIFI, 1)
+        // The first tries can fail while Wireless debugging is still starting (say, right after the phone
+        // restarted), and its port changes each time it's switched on, so look the port up again each time.
+        connectError = ""
+        for (attempt in 1..3) {
+            // Just switched on: Android may ask to allow this network, so give that time.
+            var port = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, if (wasOn || attempt > 1) 15_000 else 30_000)
+            if (port == null && toggle && wasOn) {
+                // On but silent (Wi-Fi changed, adbd stuck): restart it once.
+                runCatching {
+                    Settings.Global.putInt(cr, ADB_WIFI, 0)
+                    delay(1_500)
+                    Settings.Global.putInt(cr, ADB_WIFI, 1)
+                }
+                port = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, 15_000)
             }
-            port = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, 15_000)
+            if (port == null) break
+            val ok = try {
+                tryConnect(mg, port)
+            } catch (_: AdbPairingRequiredException) {
+                p.edit().putBoolean("paired", false).apply()
+                throw SetupError("This phone forgot AutoSwitch. Pair it again.")
+            }
+            if (ok) {
+                p.edit().putInt("port", port).apply()
+                return !wasOn
+            }
+            if (attempt < 3) delay(3_000)
         }
-        val found = port ?: throw SetupError(
-            "Wireless debugging didn't answer. Check it's on and allowed on this Wi-Fi.",
+        throw SetupError(
+            if (connectError.isEmpty()) "Wireless debugging didn't answer. Check it's on and allowed on this Wi-Fi."
+            else "Couldn't connect to Wireless debugging ($connectError).",
         )
-        val ok = try {
-            tryConnect(mg, found)
-        } catch (_: AdbPairingRequiredException) {
-            p.edit().putBoolean("paired", false).apply()
-            throw SetupError("This phone forgot AutoSwitch. Pair it again.")
-        }
-        if (!ok) throw SetupError("Wireless debugging refused AutoSwitch. Pair it again.")
-        p.edit().putInt("port", found).apply()
-        return !wasOn
     }
 
     /** Runs a shell command over ADB and returns its output. A command adbd never finishes is cut off. */
