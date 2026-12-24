@@ -43,7 +43,7 @@ object Actions {
         if (stuck.isNotEmpty()) {
             // It said yes but nothing happened, so try the other way of doing it.
             for (r in stuck) tryCommands(r.toggle, r.mode, 1).let { if (it.notReady) results[r.toggle] = it }
-            waitUntil(SETTLE_MS) { unchanged().all(::needsUnplug) }
+            waitUntil(LAST_CHANCE_MS) { unchanged().all(::needsUnplug) }
         }
         for (r in unchanged()) {
             results[r.toggle] = if (needsUnplug(r)) {
@@ -72,6 +72,9 @@ object Actions {
 
     /** Wi-Fi and Bluetooth can take a few seconds to change on a busy phone. */
     private const val SETTLE_MS = 5_000L
+
+    /** Longer before calling it a failure: right after a restart everything is slow. Only waited for when something's wrong. */
+    private const val LAST_CHANCE_MS = 15_000L
 
     fun describe(actions: Map<Toggle, Mode>): String =
         actions.filterValues { it != Mode.SKIP }.entries
