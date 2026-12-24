@@ -63,6 +63,7 @@ object Perms {
 
 object Platform {
     /** Whether [t] is on right now, or null if the phone won't say. */
+    @SuppressLint("MissingPermission") // ACCESS_NETWORK_STATE is enough for isDataEnabled, and a refusal gives null
     fun isOn(ctx: Context, t: Toggle): Boolean? = runCatching {
         when (t) {
             Toggle.MOBILE_DATA -> {
