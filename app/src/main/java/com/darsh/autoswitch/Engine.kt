@@ -12,9 +12,6 @@ import kotlinx.coroutines.sync.withLock
 object Engine {
     private val mutex = Mutex()
 
-    /** Where you were when nothing could switch, so it can be done once the helper is back. */
-    private var missed: Presence? = null
-
     /** You connected to one of your Wi-Fi networks. */
     suspend fun onReturn(ctx: Context, ssid: String) {
         mutex.withLock {
@@ -24,7 +21,7 @@ object Engine {
             Store.setPresence(Presence.HOME, ssid)
             if (prev != Presence.HOME) {
                 val results = Actions.run(s.returnActions)
-                missed = Presence.HOME.takeIf { results.any(ActionResult::notReady) }
+                remember(Missed.HOME, results)
                 report(ctx, s, "Back on $ssid", results, Notifications.ID_RETURN)
                 Notifications.cancel(ctx, Notifications.ID_LEAVE)
             }
@@ -44,26 +41,41 @@ object Engine {
             Geo.remove(ctx)
             Store.setWifiOffAtHome(false)
             val results = Actions.run(s.leaveActions)
-            missed = Presence.AWAY.takeIf { results.any(ActionResult::notReady) }
+            remember(Missed.AWAY, results)
             report(ctx, s, reason, results, Notifications.ID_LEAVE)
             Notifications.cancel(ctx, Notifications.ID_RETURN)
             WatcherService.instance?.poke()
         }
     }
 
-    /** The helper just came up: does the switching that was missed, unless you've come or gone since. */
+    /** Notes switching that couldn't happen, for [catchUp]. Newer switching replaces what was noted before. */
+    fun remember(what: Missed, results: List<ActionResult>) {
+        // Coming or going right after sleep time doesn't undo the wake-up switches still to do.
+        val keep = if (what == Missed.HOME || what == Missed.AWAY) Store.missed intersect setOf(Missed.WAKE) else emptySet()
+        Store.setMissed(if (results.any(ActionResult::notReady)) keep + what else keep)
+    }
+
+    /** The helper or Shizuku is back: does the switching that was missed, unless you've come or gone since. */
     suspend fun catchUp(ctx: Context) {
         mutex.withLock {
-            val where = missed ?: return
-            missed = null
+            val missed = Store.missed
+            if (missed.isEmpty() || Shell.ready(start = false) == null) return
+            Store.setMissed(emptySet())
             val s = Store.settings.value
-            if (!s.enabled || Store.sleepActive.value || Store.state.value.presence != where) return
-            Notifications.cancel(ctx, Notifications.ID_PROBLEM)
-            if (where == Presence.HOME) {
-                report(ctx, s, "Switched for being home", Actions.run(s.returnActions), Notifications.ID_RETURN)
+            if (!s.enabled) return
+            val presence = Store.state.value.presence
+            var actions = emptyMap<Toggle, Mode>()
+            if (Store.sleepActive.value) {
+                if (Missed.BEDTIME in missed) actions = s.sleepActions
             } else {
-                report(ctx, s, "Switched for being away", Actions.run(s.leaveActions), Notifications.ID_LEAVE)
+                if (Missed.WAKE in missed) actions = s.effectiveWakeActions
+                if (Missed.HOME in missed && presence == Presence.HOME) actions = actions + s.returnActions.filterValues { it != Mode.SKIP }
+                if (Missed.AWAY in missed && presence == Presence.AWAY) actions = actions + s.leaveActions.filterValues { it != Mode.SKIP }
             }
+            val results = Actions.run(actions)
+            if (results.isEmpty()) return
+            Notifications.cancel(ctx, Notifications.ID_PROBLEM)
+            report(ctx, s, "Caught up on missed switching", results, Notifications.ID_RETURN)
         }
     }
 
@@ -71,7 +83,12 @@ object Engine {
         val ok = results.all { it.ok }
         val text = Actions.summarize(results)
         Store.log(title, text, ok)
-        if (!ok) {
+        if (results.any(ActionResult::notReady)) {
+            Notifications.post(
+                ctx, Notifications.ID_PROBLEM, "AutoSwitch couldn't switch anything",
+                "${results.first().message.replaceFirstChar { it.uppercase() }}. Once that's sorted, it catches up by itself.",
+            )
+        } else if (!ok) {
             Notifications.post(ctx, Notifications.ID_PROBLEM, "AutoSwitch couldn't switch everything", text)
         } else if (s.notifyOnRun && results.isNotEmpty()) {
             Notifications.post(ctx, id, title, text)
@@ -86,6 +103,7 @@ object Engine {
         // Start or end sleep time if the clock says so, and set the alarm for the next change.
         val woke = Sleep.sync(ctx)
         val s = Store.settings.value
+        if (!s.enabled) Store.setMissed(emptySet())
         if (!s.enabled || Store.sleepActive.value) {
             // Off or asleep: nothing is registered, so nothing can wake AutoSwitch except its one alarm.
             Geo.remove(ctx)

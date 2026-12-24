@@ -58,6 +58,9 @@ class WatcherService : Service() {
     private var shellNames: List<String>? = null
     private var shellJob: Job? = null
 
+    /** Set once the helper or Shizuku has been asked about the current networks, so signal changes don't ask again. */
+    private var shellAsked = false
+
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var wifiStateRegistered = false
     private var leaveJob: Job? = null
@@ -67,6 +70,9 @@ class WatcherService : Service() {
 
     /** Whether the place is being watched (null = not known yet, apply on first look). */
     private var placeWatched: Boolean? = null
+
+    /** Location couldn't be turned on for the place, so try again once the helper or Shizuku is back. */
+    private var placeFailed = false
     private val evaluateRunnable = Runnable { evaluate() }
 
     private val wifiStateReceiver = object : BroadcastReceiver() {
@@ -153,6 +159,7 @@ class WatcherService : Service() {
         if (!networks.containsKey(network)) {
             networks[network] = WifiHelper.legacySsid(this)
             shellNames = null
+            shellAsked = false
         }
         resolveNamesIfNeeded()
         scheduleEvaluate()
@@ -169,27 +176,34 @@ class WatcherService : Service() {
     private fun onNetLost(network: Network) {
         networks.remove(network)
         shellNames = null
+        shellAsked = false
         scheduleEvaluate()
     }
 
     /** If Android hides a network's name, ask the helper or Shizuku once for this set of networks. */
     private fun resolveNamesIfNeeded() {
-        if (networks.values.none { it == null } || shellNames != null || shellJob?.isActive == true) return
+        if (networks.values.none { it == null } || shellNames != null || shellAsked || shellJob?.isActive == true) return
+        shellAsked = true
         shellJob = scope.launch {
-            // Right after a cold start Shizuku may need a moment to hand over its binder,
-            // and after a reboot the helper may still be starting.
+            if (Shell.ready() == null) return@launch // switcherReady() asks again once something is up
+            // Right after connecting, the system may need a moment to know the name.
             repeat(3) {
-                if (Shell.ready() != null) {
-                    val names = WifiHelper.shellSsids()
-                    if (!names.isNullOrEmpty()) {
-                        shellNames = names
-                        scheduleEvaluate()
-                        return@launch
-                    }
+                val names = WifiHelper.shellSsids()
+                if (!names.isNullOrEmpty()) {
+                    shellNames = names
+                    scheduleEvaluate()
+                    return@launch
                 }
                 delay(5_000)
             }
         }
+    }
+
+    /** The helper or Shizuku just started: do what had to wait for it. */
+    fun switcherReady() = main.post {
+        shellAsked = false
+        resolveNamesIfNeeded()
+        if (placeFailed) poke(force = true)
     }
 
     // ---------------------------------------------------------------- deciding
@@ -243,7 +257,7 @@ class WatcherService : Service() {
                 cancelLeave()
                 watchPlace(false)
                 notice("Home on $trusted. Switches when you leave.")
-                if (presence != Presence.HOME) scope.launch { Engine.onReturn(this@WatcherService, trusted) }
+                if (presence != Presence.HOME) comeHome(trusted)
             }
 
             !wifiOn -> {
@@ -283,6 +297,7 @@ class WatcherService : Service() {
     private fun watchPlace(on: Boolean) {
         if (placeWatched == on) return
         placeWatched = on
+        placeFailed = false
         val ctx = this
         scope.launch {
             if (!on) {
@@ -291,12 +306,32 @@ class WatcherService : Service() {
             }
             if (!Perms.locationOn(ctx)) {
                 val r = Actions.run(mapOf(Toggle.LOCATION to Mode.ON))
-                Store.log("Wi-Fi is off: turned Location on", "So AutoSwitch can notice you leaving your place.", r.all { it.ok })
+                if (r.any { !it.ok }) {
+                    placeFailed = true
+                    Store.log("Can't watch your place", "Location is off. ${Actions.summarize(r)}.", ok = false)
+                    return@launch
+                }
+                Store.log("Wi-Fi is off: turned Location on", "So AutoSwitch can notice you leaving your place.")
             } else {
                 Store.log("Wi-Fi is off: watching your place", "Turning Wi-Fi off doesn't count as leaving.")
             }
             if (!Geo.add(ctx, Store.settings.value)) {
                 Store.log("Couldn't watch your place", "Allow location \"All the time\" for AutoSwitch.", ok = false)
+            }
+        }
+    }
+
+    private var returnJob: Job? = null
+
+    private fun comeHome(ssid: String) {
+        if (returnJob?.isActive == true) return
+        // The screen is often off when you get home. A short wake lock lets the switching finish.
+        holdWakeLock(30_000L)
+        returnJob = scope.launch {
+            try {
+                Engine.onReturn(this@WatcherService, ssid)
+            } finally {
+                if (leaveJob?.isActive != true) releaseWakeLock()
             }
         }
     }
@@ -324,12 +359,12 @@ class WatcherService : Service() {
     private fun cancelLeave() {
         if (leaveJob?.isActive == true) leaveJob?.cancel()
         leaveJob = null
-        releaseWakeLock()
+        if (returnJob?.isActive != true) releaseWakeLock()
     }
 
     private fun holdWakeLock(ms: Long) {
         val wl = wakeLock ?: getSystemService(PowerManager::class.java)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoSwitch:leave").also {
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoSwitch:switching").also {
                 it.setReferenceCounted(false)
                 wakeLock = it
             }

@@ -18,6 +18,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.service.quicksettings.TileService
+import android.util.AtomicFile
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
@@ -46,6 +47,7 @@ import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import java.io.File
+import java.io.IOException
 import java.math.BigInteger
 import java.net.BindException
 import java.net.InetSocketAddress
@@ -114,11 +116,16 @@ object WirelessAdb {
             setTimeout(10, TimeUnit.SECONDS)
             setThrowOnUnauthorised(true) // never raise Android's "Allow USB debugging?" prompt by ourselves
             val dir = File(ctx.noBackupFilesDir, "adb").apply { mkdirs() }
-            val kf = File(dir, "key")
-            val cf = File(dir, "cert")
-            if (kf.exists() && cf.exists()) {
-                pk = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(kf.readBytes()))
-                crt = cf.inputStream().use { CertificateFactory.getInstance("X.509").generateCertificate(it) }
+            // AtomicFile: if the phone dies while writing, the old file or none is left, never half of one.
+            val kf = AtomicFile(File(dir, "key"))
+            val cf = AtomicFile(File(dir, "cert"))
+            val saved = runCatching {
+                KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(kf.readFully())) to
+                    CertificateFactory.getInstance("X.509").generateCertificate(cf.readFully().inputStream())
+            }.getOrNull()
+            if (saved != null) {
+                pk = saved.first
+                crt = saved.second
             } else {
                 val kp = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
                 val name = X500Name("CN=AutoSwitch")
@@ -129,8 +136,21 @@ object WirelessAdb {
                     ).build(JcaContentSignerBuilder("SHA256withRSA").build(kp.private)),
                 )
                 pk = kp.private
-                kf.writeBytes(pk.encoded)
-                cf.writeBytes(crt.encoded)
+                kf.save(pk.encoded)
+                cf.save(crt.encoded)
+                // The phone doesn't know a new key, so an earlier pairing no longer counts.
+                if (paired(ctx)) prefs(ctx).edit().putBoolean("paired", false).apply()
+            }
+        }
+
+        private fun AtomicFile.save(bytes: ByteArray) {
+            val out = startWrite()
+            try {
+                out.write(bytes)
+                finishWrite(out)
+            } catch (e: IOException) {
+                failWrite(out)
+                throw e
             }
         }
 
@@ -592,6 +612,7 @@ object WirelessAdb {
     /** The helper is running: hear about it if it dies, and do any switching that was missed. */
     private fun up(ctx: Context) {
         keepWatch(ctx)
+        WatcherService.instance?.switcherReady()
         scope.launch { Engine.catchUp(ctx) }
     }
 
@@ -787,7 +808,7 @@ object WirelessAdb {
             .addFlags(FRESH)
         val found = runCatching {
             ctx.packageManager.queryIntentActivities(page, 0).map { it.activityInfo }
-                .firstOrNull { it.exported && it.name.contains("DevelopmentSettingsDashboard") }
+                .firstOrNull { it.exported && it.name.contains("DevelopmentSettings") }
         }.getOrNull()
         if (found != null) return page.setClassName(found.packageName, found.name)
         return Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)

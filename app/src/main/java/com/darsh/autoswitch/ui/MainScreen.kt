@@ -2,12 +2,16 @@ package com.darsh.autoswitch.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings as SystemSettings
 import android.text.format.DateUtils
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -88,6 +92,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -133,8 +138,12 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
 
-/** Shizuku, or Shizuku+ which works the same way. */
-private val SHIZUKU_PACKAGES = listOf("moe.shizuku.privileged.api", "af.shizuku.plus.api")
+/** Shizuku+ first: its optional companion app uses the original Shizuku's name, but only the main app can start it. */
+private val SHIZUKU_PACKAGES = listOf("af.shizuku.plus.api", "moe.shizuku.privileged.api")
+private const val SHIZUKU_DOWNLOAD = "https://shizuku.rikka.app/download/"
+
+private fun shizukuApp(ctx: Context): Intent? =
+    SHIZUKU_PACKAGES.firstNotNullOfOrNull(ctx.packageManager::getLaunchIntentForPackage)
 
 private data class Checks(
     val shizuku: ShizukuStatus,
@@ -221,31 +230,54 @@ fun MainScreen(tick: Int) {
         localTick++
         rearm()
     }
-    val fineLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions(), refreshAndArm)
-    val bgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), refreshAndArm)
+    val settingsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult(), refreshAndArm)
+
+    fun startSetup() {
+        WirelessAdb.startSetup(ctx)
+        // The details are in a card further down, so say what's wrong here too.
+        WirelessAdb.status.value.takeIf { it.phase == WirelessAdb.Phase.FAILED }?.let { toast(it.msg) }
+    }
+
+    // After two refusals Android answers "no" by itself, without asking. Then only the app's settings page helps.
+    var askedAt by remember { mutableLongStateOf(0L) }
+    fun answered(granted: Boolean) {
+        localTick++
+        rearm()
+        if (!granted && SystemClock.elapsedRealtime() - askedAt < 500) {
+            val page = Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
+            runCatching { settingsLauncher.launch(page) }
+        }
+    }
+    val fineLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        answered(it[Manifest.permission.ACCESS_FINE_LOCATION] == true)
+    }
+    val bgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), ::answered)
     var setupAfterNotifications by remember { mutableStateOf(false) }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        localTick++
+        answered(granted)
         if (setupAfterNotifications) {
             setupAfterNotifications = false
-            if (granted) WirelessAdb.startSetup(ctx)
+            if (granted) startSetup()
             else toast("Allow notifications: the pairing code is typed into one.")
         }
     }
-    val settingsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult(), refreshAndArm)
 
     val requestFine = {
+        askedAt = SystemClock.elapsedRealtime()
         fineLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
     }
 
     val openShizuku: () -> Unit = {
         when (checks.shizuku) {
             ShizukuStatus.NOT_RUNNING -> {
-                val launch = SHIZUKU_PACKAGES.firstNotNullOfOrNull(ctx.packageManager::getLaunchIntentForPackage)
-                if (launch != null) ctx.startActivity(launch)
-                else toast("Shizuku isn't installed")
+                val open = shizukuApp(ctx) ?: Intent(Intent.ACTION_VIEW, Uri.parse(SHIZUKU_DOWNLOAD))
+                runCatching { ctx.startActivity(open) }.onFailure { toast("Shizuku isn't installed") }
             }
-            ShizukuStatus.NO_PERMISSION -> runCatching { Shizuku.requestPermission(7) }
+            ShizukuStatus.NO_PERMISSION -> runCatching {
+                // Refused for good: only Shizuku's own list of apps can allow it now.
+                val open = if (Shizuku.shouldShowRequestPermissionRationale()) shizukuApp(ctx) else null
+                if (open != null) ctx.startActivity(open) else Shizuku.requestPermission(7)
+            }
             ShizukuStatus.READY -> Unit
         }
     }
@@ -253,9 +285,10 @@ fun MainScreen(tick: Int) {
     val setUpHelper: () -> Unit = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !checks.notifications) {
             setupAfterNotifications = true
+            askedAt = SystemClock.elapsedRealtime()
             notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            WirelessAdb.startSetup(ctx)
+            startSetup()
         }
     }
 
@@ -301,6 +334,7 @@ fun MainScreen(tick: Int) {
                         onBackground = {
                             if (!checks.fine) requestFine()
                             else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                askedAt = SystemClock.elapsedRealtime()
                                 bgLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
                             }
                         },
@@ -315,6 +349,7 @@ fun MainScreen(tick: Int) {
                         },
                         onNotifications = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                askedAt = SystemClock.elapsedRealtime()
                                 notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                             }
                         },
@@ -487,6 +522,7 @@ fun MainScreen(tick: Int) {
                     onNotify = { on ->
                         change { it.copy(notifyOnRun = on) }
                         if (on && !checks.notifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            askedAt = SystemClock.elapsedRealtime()
                             notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         }
                     },
@@ -1147,7 +1183,12 @@ private fun ActivityCard(log: List<LogEntry>, onClear: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     SectionCard {
         SectionHeader("Activity") {
-            if (log.isNotEmpty()) TextButton(onClick = onClear) { Text("Clear") }
+            if (log.isNotEmpty()) {
+                Row {
+                    TextButton(onClick = { copyLog(ctx, log) }) { Text("Copy") }
+                    TextButton(onClick = onClear) { Text("Clear") }
+                }
+            }
         }
         if (log.isEmpty()) {
             Text(
@@ -1168,12 +1209,7 @@ private fun ActivityCard(log: List<LogEntry>, onClear: () -> Unit) {
                     )
                 },
                 overlineContent = {
-                    Text(
-                        DateUtils.formatDateTime(
-                            ctx, e.time,
-                            DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH or DateUtils.FORMAT_NO_YEAR,
-                        ),
-                    )
+                    Text(entryTime(ctx, e.time))
                 },
                 headlineContent = { Text(e.title) },
                 supportingContent = if (e.detail.isNotBlank()) ({ Text(e.detail) }) else null,
@@ -1184,6 +1220,30 @@ private fun ActivityCard(log: List<LogEntry>, onClear: () -> Unit) {
                 Text(if (expanded) "Show less" else "Show all ${log.size}")
             }
         }
+    }
+}
+
+private fun entryTime(ctx: Context, time: Long): String = DateUtils.formatDateTime(
+    ctx, time,
+    DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH or DateUtils.FORMAT_NO_YEAR,
+)
+
+/** Copies the whole log as text, newest first. Android 13+ shows its own "copied" message. */
+private fun copyLog(ctx: Context, log: List<LogEntry>) {
+    val version = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull()
+    val text = buildString {
+        appendLine("AutoSwitch $version, Android ${Build.VERSION.RELEASE}, ${Build.MANUFACTURER} ${Build.MODEL}")
+        log.forEach { e ->
+            append(entryTime(ctx, e.time)).append(if (e.ok) "  " else "  [problem] ").append(e.title)
+            if (e.detail.isNotBlank()) append(": ").append(e.detail)
+            appendLine()
+        }
+    }
+    val copied = runCatching {
+        ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("AutoSwitch activity", text))
+    }.isSuccess
+    if (!copied || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        Toast.makeText(ctx, if (copied) "Copied" else "Couldn't copy", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -1238,6 +1298,7 @@ private fun SwitchingCard(
     val autoRestart = remember(checks, adb) { WirelessAdb.restartsItself(ctx) }
     val stopped = remember(checks, adb) { WirelessAdb.stoppedByYou(ctx) }
     val localPort = remember(checks, adb) { WirelessAdb.localPortOn(ctx) }
+    val shizukuInstalled = remember(checks) { shizukuApp(ctx) != null }
     val busy = adb.phase == WirelessAdb.Phase.PAIRING || adb.phase == WirelessAdb.Phase.STARTING
     SectionCard {
         SectionHeader(
@@ -1353,7 +1414,7 @@ private fun SwitchingCard(
             },
             trailingContent = when (checks.shizuku) {
                 ShizukuStatus.NO_PERMISSION -> { { FilledTonalButton(onClick = onShizuku) { Text("Allow") } } }
-                ShizukuStatus.NOT_RUNNING -> { { OutlinedButton(onClick = onShizuku) { Text("Open") } } }
+                ShizukuStatus.NOT_RUNNING -> { { OutlinedButton(onClick = onShizuku) { Text(if (shizukuInstalled) "Open" else "Get") } } }
                 ShizukuStatus.READY -> null
             },
         )

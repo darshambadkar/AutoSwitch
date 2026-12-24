@@ -34,11 +34,12 @@
         android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
 
-    <!-- To find the phone's Wireless debugging page. -->
+    <!-- To find the phone's Wireless debugging page, and Shizuku or Shizuku+. Android 11+ hides other apps otherwise. -->
     <queries>
         <intent>
             <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
         </intent>
+        <package android:name="moe.shizuku.privileged.api" />
         <package android:name="af.shizuku.plus.api" />
     </queries>
 
