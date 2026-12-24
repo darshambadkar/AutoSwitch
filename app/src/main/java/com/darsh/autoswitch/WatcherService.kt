@@ -1,5 +1,6 @@
 package com.darsh.autoswitch
 
+import android.annotation.SuppressLint
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -120,6 +121,7 @@ class WatcherService : Service() {
 
     private var lastNotice = ""
 
+    @SuppressLint("MissingPermission") // checked by Perms.notifications
     private fun notice(text: String) {
         if (text == lastNotice || !Perms.notifications(this)) return
         lastNotice = text
