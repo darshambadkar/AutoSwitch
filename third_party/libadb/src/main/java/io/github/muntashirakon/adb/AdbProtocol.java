@@ -21,7 +21,7 @@ import java.util.Arrays;
  * This class provides useful functions and fields for ADB protocol details.
  */
 // Copyright 2013 Cameron Gutman
-final class AdbProtocol {
+public final class AdbProtocol {
     /**
      * The length of the ADB message header
      */

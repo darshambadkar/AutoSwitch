@@ -153,6 +153,7 @@ public final class PairingConnectionCtx implements Closeable {
             // TODO: Write automated test scripts after removing Conscrypt dependency.
         } else { // role == Role.Client
             socket = new Socket(mHost, mPort);
+            socket.setSoTimeout(10_000); // AutoSwitch change: never wait forever for something that isn't adbd
         }
         mSocket = socket;
         socket.setTcpNoDelay(true);

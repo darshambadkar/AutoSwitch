@@ -25,7 +25,9 @@ import androidx.core.app.RemoteInput
 import com.darsh.autoswitch.helper.Wire
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.AdbPairingRequiredException
+import io.github.muntashirakon.adb.AdbProtocol
 import io.github.muntashirakon.adb.android.AdbMdns
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -97,6 +99,7 @@ object WirelessAdb {
     private const val ADB_WIFI = "adb_wifi_enabled"
     private const val ADB_TIMEOUT = "adb_allowed_connection_time"
     private const val TRY_LOCAL = "Turn on \"Restart without Wi-Fi\" under How it switches if this keeps happening."
+    private val AUTO_PORTS = 32_768..60_999 // where Android puts Wireless debugging and its pairing screen
     private val LOCAL_PORTS = 32_001..32_700 // below Android's range for outgoing connections, above the helper's own
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -340,13 +343,13 @@ object WirelessAdb {
      * Finds where Wireless debugging listens. For about two minutes Android can answer with an old port,
      * so each answer is checked, and AutoSwitch keeps asking until one really answers.
      */
-    private suspend fun discover(ctx: Context, type: String, ms: Long): Found? {
+    private suspend fun search(ctx: Context, type: String, ms: Long): Found? {
         val seen = Channel<Found>(Channel.UNLIMITED)
         val mdns = AdbMdns(ctx, type) { host, port ->
             if (host != null && port > 0) seen.trySend(Found(host.hostAddress ?: HOST, port))
         }
-        mdns.start()
         try {
+            mdns.start()
             return withTimeoutOrNull(ms) {
                 var found: Found? = null
                 while (found == null) {
@@ -359,10 +362,51 @@ object WirelessAdb {
                 }
                 found
             }
+        } catch (e: RuntimeException) { // the phone doesn't let apps search
+            if (e is CancellationException) throw e
+            return null
         } finally {
             runCatching { mdns.stop() }
         }
     }
+
+    /**
+     * Finds the port to connect to. Some phones (Vivo, for one) can block that search for apps in the
+     * background. Then it's found by knocking: adbd is one of the few that listen in Android's range
+     * for automatic ports, and the only one that answers in ADB.
+     */
+    private suspend fun discover(ctx: Context, ms: Long): Found? {
+        val p = prefs(ctx)
+        // Once the search has let us down, knock first: that takes a few seconds instead of up to 30.
+        val knockFirst = p.getBoolean("knock", false)
+        if (knockFirst) knock()?.let { return it }
+        search(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, ms)?.let {
+            if (knockFirst) p.edit().remove("knock").apply()
+            return it
+        }
+        return knock()?.also { p.edit().putBoolean("knock", true).apply() }
+    }
+
+    private suspend fun knock(): Found? = listening().firstOrNull(::speaksAdb)?.let { Found(HOST, it) }
+
+    /** Ports something on this phone listens on, in the range Android picks from. Doesn't connect to any of them. */
+    private suspend fun listening(): List<Int> = withContext(Dispatchers.IO) {
+        AUTO_PORTS.filter { port ->
+            runCatching { ServerSocket().use { it.bind(InetSocketAddress(HOST, port), 1) } }.exceptionOrNull() is BindException
+        }
+    }
+
+    /** Says hello the way ADB does. Wireless debugging answers by asking for a secure connection. */
+    private fun speaksAdb(port: Int): Boolean = runCatching {
+        Socket().use { s ->
+            s.connect(InetSocketAddress(HOST, port), 1_000)
+            s.soTimeout = 2_000
+            s.getOutputStream().write(AdbProtocol.generateConnect(Build.VERSION.SDK_INT))
+            val reply = ByteArray(4)
+            java.io.DataInputStream(s.getInputStream()).readFully(reply)
+            java.nio.ByteBuffer.wrap(reply).order(java.nio.ByteOrder.LITTLE_ENDIAN).int == AdbProtocol.A_STLS
+        }
+    }.getOrDefault(false)
 
     /** Some phones only listen on their Wi-Fi address, so that's tried after 127.0.0.1. Null if neither answers. */
     private suspend fun check(type: String, f: Found): Found? {
@@ -429,7 +473,7 @@ object WirelessAdb {
         connectError = ""
         for (attempt in 1..3) {
             // Just switched on: Android may ask to allow this network, so give that time.
-            var at = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, if (wasOn || attempt > 1) 15_000 else 30_000)
+            var at = discover(ctx, if (wasOn || attempt > 1) 15_000 else 30_000)
             if (at == null && toggle && wasOn) {
                 // On but silent (Wi-Fi changed, adbd stuck): restart it once.
                 runCatching {
@@ -437,7 +481,7 @@ object WirelessAdb {
                     delay(1_500)
                     Settings.Global.putInt(cr, ADB_WIFI, 1)
                 }
-                at = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, 15_000)
+                at = discover(ctx, 15_000)
             }
             if (at == null) break
             val ok = try {
@@ -561,7 +605,7 @@ object WirelessAdb {
     }
 
     /**
-     * Some phones (OPPO, realme, OnePlus, Xiaomi) don't let ADB hand out permissions until a switch in
+     * Some phones (OPPO, realme, OnePlus, Xiaomi, maybe Vivo) don't let ADB hand out permissions until a switch in
      * Developer options is changed. The helper still works without it, but can't restart by itself.
      */
     private fun permissionRefused(ctx: Context, said: String) {
@@ -571,7 +615,7 @@ object WirelessAdb {
         Store.log(
             "The helper can't restart by itself yet",
             "Your phone stops ADB from giving permissions. In Developer options turn on \"Disable permission monitoring\" " +
-                "(OPPO, realme, OnePlus) or \"USB debugging (Security settings)\" (Xiaomi). Then under How it switches tap Stop helper, then Start. " +
+                "(OPPO, realme, OnePlus) or \"USB debugging (Security settings)\" (Xiaomi, Vivo). Then under How it switches tap Stop helper, then Start. " +
                 said.trim().lineSequence().firstOrNull { it.contains("Exception") }.orEmpty().take(200),
             ok = false,
         )
@@ -851,14 +895,15 @@ object WirelessAdb {
         _status.value = Status(Phase.PAIRING, "Pairing…")
         post(ctx, "Pairing…", "Keep the pairing code on screen for a moment.", quiet = true)
         try {
-            val at = discover(ctx, AdbMdns.SERVICE_TYPE_TLS_PAIRING, 15_000)
-                ?: throw SetupError("Couldn't find the pairing code screen. Open \"Pair device with pairing code\" and try again.")
+            val at = search(ctx, AdbMdns.SERVICE_TYPE_TLS_PAIRING, 10_000)
             if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
                 // Android 11 has no public API for the TLS key export pairing needs (12+ does).
                 runCatching { HiddenApiBypass.addHiddenApiExemptions("Lcom/android/org/conscrypt/") }
             }
             try {
-                mgr(ctx).pair(at.host, at.port, code)
+                if (at != null) mgr(ctx).pair(at.host, at.port, code) else pairByKnocking(ctx, code)
+            } catch (e: SetupError) {
+                throw e
             } catch (e: Exception) {
                 Store.log("Pairing failed", describe(e), ok = false)
                 throw SetupError(
@@ -890,6 +935,26 @@ object WirelessAdb {
                 askCode = !pairedNow,
             )
         }
+    }
+
+    /**
+     * The phone wouldn't say which port the pairing screen uses, so try the code on each one that could be it.
+     * Only the pairing screen can answer to it. Don't greet the ports first, as [speaksAdb] does: the
+     * pairing screen closes after any connection.
+     */
+    private suspend fun pairByKnocking(ctx: Context, code: String) {
+        val mg = mgr(ctx)
+        var closest: Exception? = null
+        for (port in listening()) {
+            try {
+                mg.pair(HOST, port, code)
+                prefs(ctx).edit().putBoolean("knock", true).apply()
+                return
+            } catch (e: Exception) {
+                if (looksLikeWrongCode(e)) closest = e
+            }
+        }
+        throw closest ?: SetupError("Couldn't find the pairing code screen. Open \"Pair device with pairing code\" and try again.")
     }
 
     /** adbd just drops the connection when the code is wrong, so these are what a wrong code looks like. */
