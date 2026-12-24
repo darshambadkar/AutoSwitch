@@ -11,7 +11,7 @@ For every situation you pick On, Off or Skip for each switch.
 
 <b>Needs</b>
 <ul>
-<li><a href="https://shizuku.rikka.app/">Shizuku</a>, which lets AutoSwitch switch mobile data, Bluetooth and Wi-Fi.</li>
+<li><a href="https://shizuku.rikka.app/">Shizuku</a> or Shizuku+, which lets AutoSwitch switch mobile data, Bluetooth and Wi-Fi.</li>
 <li>Location permission, because Android only shares the Wi-Fi name with apps that have it.</li>
 </ul>
 

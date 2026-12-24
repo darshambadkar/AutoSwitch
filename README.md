@@ -7,7 +7,7 @@ when you leave your Wi-Fi, and switches them back when you get home. Between tho
 sleeps, so it uses almost no battery.
 
 **[Download the latest APK](https://github.com/darshambadkar/AutoSwitch/releases/latest)** ·
-Android 8.0 or newer · Needs [Shizuku](https://shizuku.rikka.app/) · Package `com.darsh.autoswitch`
+Android 8.0 or newer · Needs [Shizuku](https://shizuku.rikka.app/) (or Shizuku+) · Package `com.darsh.autoswitch`
 
 ## Screenshots
 
@@ -33,7 +33,9 @@ Android 8.0 or newer · Needs [Shizuku](https://shizuku.rikka.app/) · Package `
 ## How to use
 
 1. Install [Shizuku](https://shizuku.rikka.app/guide/setup/) and start it. Without root, Shizuku has
-   to be started again after each reboot.
+   to be started again after each reboot. If it isn't running when something should switch, AutoSwitch
+   does it as soon as Shizuku is back. If your phone keeps stopping Shizuku (some do that at every
+   unlock), try [Shizuku+](https://github.com/thejaustin/ShizukuPlus).
 2. Download `AutoSwitch-vX.Y.Z.apk` from [Releases](https://github.com/darshambadkar/AutoSwitch/releases)
    and install it.
 3. Open AutoSwitch and work through the **Finish setting up** card: Shizuku access, location
@@ -57,7 +59,7 @@ Don't force-stop AutoSwitch: that stops the Wi-Fi watcher until you open the app
 | Foreground service | The Wi-Fi watcher. It waits without timers, polling or scanning, and shows a hidden notification. |
 | Notifications (optional) | Tells you what was switched, and shows the watcher's notification. |
 | Run at startup | Starts the watcher and the sleep time alarms again after a reboot or an app update. |
-| Prevent sleeping (wake lock) | Keeps the phone awake for the few seconds of the "leaving" countdown, then lets go. |
+| Prevent sleeping (wake lock) | Keeps the phone awake for the few seconds of the "leaving" countdown and the switching, then lets go. |
 | Ignore battery optimisations | Asks for "Unrestricted" battery use so Android doesn't stop the watcher. |
 | Exact alarms | One alarm at the start and one at the end of sleep time. |
 
