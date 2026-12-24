@@ -1,0 +1,5 @@
+Choose how AutoSwitch switches: your phone's Wireless debugging (new, Android 11+, no other app needed) or Shizuku.
+• If Wireless debugging stops working, Shizuku takes over until it's back.
+• Bedtime Battery Saver now works while charging: it turns on when you unplug.
+• Checks that every switch really happened, and catches up on what was missed.
+• Clearer location setup, and extra steps for Vivo, OnePlus, OPPO, realme and Xiaomi.

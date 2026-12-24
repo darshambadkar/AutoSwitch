@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.net.ConnectivityManager
@@ -15,10 +16,14 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -54,6 +59,27 @@ object Perms {
     fun batteryUnrestricted(ctx: Context) = runCatching {
         ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
     }.getOrDefault(false)
+}
+
+object Platform {
+    /** Whether [t] is on right now, or null if the phone won't say. */
+    fun isOn(ctx: Context, t: Toggle): Boolean? = runCatching {
+        when (t) {
+            Toggle.MOBILE_DATA -> {
+                val sim = SubscriptionManager.getDefaultDataSubscriptionId()
+                if (sim == SubscriptionManager.INVALID_SUBSCRIPTION_ID) null
+                else ctx.getSystemService(TelephonyManager::class.java).createForSubscriptionId(sim).isDataEnabled
+            }
+            Toggle.BLUETOOTH -> Settings.Global.getInt(ctx.contentResolver, Settings.Global.BLUETOOTH_ON) != 0
+            Toggle.WIFI -> ctx.applicationContext.getSystemService(WifiManager::class.java).isWifiEnabled
+            Toggle.BATTERY_SAVER -> ctx.getSystemService(PowerManager::class.java).isPowerSaveMode
+            Toggle.LOCATION -> LocationManagerCompat.isLocationEnabled(ctx.getSystemService(LocationManager::class.java))
+        }
+    }.getOrNull()
+
+    fun charging(ctx: Context): Boolean =
+        (ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            ?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
 }
 
 /** What Wi-Fi the phone is on right now. [ssids] holds null for a network whose name can't be read. */
@@ -170,7 +196,7 @@ object Geo {
     )
 
     @SuppressLint("MissingPermission")
-    suspend fun add(ctx: Context, s: Settings): Boolean {
+    suspend fun add(ctx: Context, s: com.darsh.autoswitch.Settings): Boolean {
         val lat = s.lat ?: return false
         val lng = s.lng ?: return false
         if (!Perms.fineLocation(ctx) || !Perms.backgroundLocation(ctx)) return false
@@ -220,6 +246,7 @@ object Notifications {
     const val ID_PROBLEM = 12
     const val ID_SLEEP = 13
     const val ID_HELPER = 14
+    const val ID_UNPLUG = 15
 
     fun createChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -248,10 +275,10 @@ object Notifications {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    fun watcher(ctx: Context, text: String) =
+    fun watcher(ctx: Context, text: String, title: String = "Watching your Wi-Fi") =
         NotificationCompat.Builder(ctx, CH_WATCHER)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Watching your Wi-Fi")
+            .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
             .setSilent(true)

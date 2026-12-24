@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeveloperMode
@@ -116,12 +117,14 @@ import com.darsh.autoswitch.HelperSetupService
 import com.darsh.autoswitch.LogEntry
 import com.darsh.autoswitch.Mode
 import com.darsh.autoswitch.Perms
+import com.darsh.autoswitch.PhoneMaker
 import com.darsh.autoswitch.Presence
 import com.darsh.autoswitch.Settings
 import com.darsh.autoswitch.Shell
 import com.darsh.autoswitch.ShizukuStatus
 import com.darsh.autoswitch.StateInfo
 import com.darsh.autoswitch.Store
+import com.darsh.autoswitch.Switcher
 import com.darsh.autoswitch.Toggle
 import com.darsh.autoswitch.WifiHelper
 import com.darsh.autoswitch.WatcherService
@@ -138,14 +141,11 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
 
-/** Shizuku+ first: its optional companion app uses the original Shizuku's name, but only the main app can start it. */
-private val SHIZUKU_PACKAGES = listOf("af.shizuku.plus.api", "moe.shizuku.privileged.api")
 private const val SHIZUKU_DOWNLOAD = "https://shizuku.rikka.app/download/"
 
-private fun shizukuApp(ctx: Context): Intent? =
-    SHIZUKU_PACKAGES.firstNotNullOfOrNull(ctx.packageManager::getLaunchIntentForPackage)
-
 private data class Checks(
+    /** What you chose to switch with. */
+    val switcher: Switcher,
     val shizuku: ShizukuStatus,
     val helper: Boolean,
     /** The helper isn't running, but AutoSwitch can start it over the local port when it's needed. */
@@ -155,9 +155,11 @@ private data class Checks(
     val locationOn: Boolean,
     val battery: Boolean,
     val notifications: Boolean,
+    val makerDone: Boolean,
 ) {
     companion object {
-        fun read(ctx: Context, helper: Boolean, standby: Boolean) = Checks(
+        fun read(ctx: Context, switcher: Switcher, helper: Boolean, standby: Boolean) = Checks(
+            switcher = switcher,
             shizuku = Shell.shizukuStatus(),
             helper = helper,
             standby = standby,
@@ -166,14 +168,17 @@ private data class Checks(
             locationOn = Perms.locationOn(ctx),
             battery = Perms.batteryUnrestricted(ctx),
             notifications = Perms.notifications(ctx),
+            makerDone = PhoneMaker.current == null || Store.makerDone,
         )
     }
 
-    /** Something can run the switches: the built-in helper or Shizuku. */
-    val canSwitch get() = helper || standby || shizuku == ShizukuStatus.READY
+    val wireless get() = switcher == Switcher.HELPER
+
+    /** Something can run the switches: what you chose, or Shizuku standing in for Wireless debugging. */
+    val canSwitch get() = (wireless && (helper || standby)) || shizuku == ShizukuStatus.READY
 
     val pending get() = listOf(
-        canSwitch, fine, background, battery, notifications,
+        canSwitch, fine, background || !fine, battery, notifications, makerDone,
     ).count { !it }
 }
 
@@ -201,7 +206,9 @@ fun MainScreen(tick: Int) {
     val adb by WirelessAdb.status.collectAsStateWithLifecycle()
     var localTick by remember { mutableIntStateOf(0) }
     val standby by WirelessAdb.standby.collectAsStateWithLifecycle()
-    val checks = remember(tick, localTick, helperRunning, standby) { Checks.read(ctx, helperRunning, standby) }
+    val switcher by Store.switcher.collectAsStateWithLifecycle()
+    val standIn by Store.standIn.collectAsStateWithLifecycle()
+    val checks = remember(tick, localTick, switcher, helperRunning, standby) { Checks.read(ctx, switcher, helperRunning, standby) }
     var currentSsid by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(tick, localTick) {
         if (Helper.ping(ctx) == null) {
@@ -248,9 +255,6 @@ fun MainScreen(tick: Int) {
             runCatching { settingsLauncher.launch(page) }
         }
     }
-    val fineLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        answered(it[Manifest.permission.ACCESS_FINE_LOCATION] == true)
-    }
     val bgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), ::answered)
     var setupAfterNotifications by remember { mutableStateOf(false) }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -261,6 +265,17 @@ fun MainScreen(tick: Int) {
             else toast("Allow notifications: the pairing code is typed into one.")
         }
     }
+    fun requestBackground() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        askedAt = SystemClock.elapsedRealtime()
+        bgLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+    }
+    val fineLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val granted = it[Manifest.permission.ACCESS_FINE_LOCATION] == true
+        answered(granted)
+        // Android leaves "Allow all the time" out of its first question, so go on to the second.
+        if (granted && !Perms.backgroundLocation(ctx)) requestBackground()
+    }
 
     val requestFine = {
         askedAt = SystemClock.elapsedRealtime()
@@ -270,12 +285,12 @@ fun MainScreen(tick: Int) {
     val openShizuku: () -> Unit = {
         when (checks.shizuku) {
             ShizukuStatus.NOT_RUNNING -> {
-                val open = shizukuApp(ctx) ?: Intent(Intent.ACTION_VIEW, Uri.parse(SHIZUKU_DOWNLOAD))
+                val open = Shell.shizukuApp(ctx) ?: Intent(Intent.ACTION_VIEW, Uri.parse(SHIZUKU_DOWNLOAD))
                 runCatching { ctx.startActivity(open) }.onFailure { toast("Shizuku isn't installed") }
             }
             ShizukuStatus.NO_PERMISSION -> runCatching {
                 // Refused for good: only Shizuku's own list of apps can allow it now.
-                val open = if (Shizuku.shouldShowRequestPermissionRationale()) shizukuApp(ctx) else null
+                val open = if (Shizuku.shouldShowRequestPermissionRationale()) Shell.shizukuApp(ctx) else null
                 if (open != null) ctx.startActivity(open) else Shizuku.requestPermission(7)
             }
             ShizukuStatus.READY -> Unit
@@ -324,19 +339,14 @@ fun MainScreen(tick: Int) {
                         paired = WirelessAdb.supported && WirelessAdb.paired(ctx),
                         onSwitching = {
                             when {
-                                checks.shizuku == ShizukuStatus.NO_PERMISSION -> openShizuku()
-                                WirelessAdb.supported && WirelessAdb.paired(ctx) -> HelperSetupService.start(ctx)
-                                WirelessAdb.supported -> setUpHelper()
-                                else -> openShizuku()
+                                !checks.wireless -> openShizuku()
+                                WirelessAdb.paired(ctx) -> HelperSetupService.start(ctx)
+                                else -> setUpHelper()
                             }
                         },
                         onFine = requestFine,
                         onBackground = {
-                            if (!checks.fine) requestFine()
-                            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                askedAt = SystemClock.elapsedRealtime()
-                                bgLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-                            }
+                            if (!checks.fine) requestFine() else requestBackground()
                         },
                         onLocationOn = {
                             settingsLauncher.launch(Intent(SystemSettings.ACTION_LOCATION_SOURCE_SETTINGS))
@@ -352,6 +362,13 @@ fun MainScreen(tick: Int) {
                                 askedAt = SystemClock.elapsedRealtime()
                                 notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                             }
+                        },
+                        onMaker = {
+                            if (PhoneMaker.current?.open(ctx) != true) toast("Couldn't open that page. The steps are on the card.")
+                        },
+                        onMakerDone = {
+                            Store.makerDone = true
+                            localTick++
                         },
                     )
                 }
@@ -415,7 +432,7 @@ fun MainScreen(tick: Int) {
                     onChange = { t, m -> change { it.copy(leaveActions = it.leaveActions + (t to m)) } },
                     onRun = {
                         scope.launch {
-                            val r = Actions.run(settings.leaveActions)
+                            val r = Actions.run(ctx, settings.leaveActions)
                             Store.log("Test: leave switches", Actions.summarize(r), r.all { it.ok })
                             toast(Actions.summarize(r))
                         }
@@ -434,7 +451,7 @@ fun MainScreen(tick: Int) {
                     onChange = { t, m -> change { it.copy(returnActions = it.returnActions + (t to m)) } },
                     onRun = {
                         scope.launch {
-                            val r = Actions.run(settings.returnActions)
+                            val r = Actions.run(ctx, settings.returnActions)
                             Store.log("Test: back-home switches", Actions.summarize(r), r.all { it.ok })
                             toast(Actions.summarize(r))
                         }
@@ -462,7 +479,7 @@ fun MainScreen(tick: Int) {
                         onChange = { t, m -> change { it.copy(sleepActions = it.sleepActions + (t to m)) } },
                         onRun = {
                             scope.launch {
-                                val r = Actions.run(settings.sleepActions)
+                                val r = Actions.run(ctx, settings.sleepActions)
                                 Store.log("Test: bedtime switches", Actions.summarize(r), r.all { it.ok })
                                 toast(Actions.summarize(r))
                             }
@@ -480,7 +497,7 @@ fun MainScreen(tick: Int) {
                         onChange = { t, m -> change { it.copy(wakeActions = it.wakeActions + (t to m)) } },
                         onRun = {
                             scope.launch {
-                                val r = Actions.run(settings.effectiveWakeActions)
+                                val r = Actions.run(ctx, settings.effectiveWakeActions)
                                 Store.log("Test: wake-up switches", Actions.summarize(r), r.all { it.ok })
                                 toast(Actions.summarize(r))
                             }
@@ -492,6 +509,13 @@ fun MainScreen(tick: Int) {
             item(key = "switching") {
                 SwitchingCard(
                     checks = checks,
+                    standIn = standIn,
+                    onChoose = { s ->
+                        WirelessAdb.choose(ctx, s)
+                        localTick++
+                        // Shizuku is there but AutoSwitch may not use it yet: ask right away.
+                        if (s == Switcher.SHIZUKU && checks.shizuku == ShizukuStatus.NO_PERMISSION) openShizuku()
+                    },
                     paired = remember(localTick, adb.phase, helperRunning) { WirelessAdb.paired(ctx) },
                     adb = adb,
                     onSetUp = setUpHelper,
@@ -648,37 +672,40 @@ private fun SetupCard(
     onLocationOn: () -> Unit,
     onBattery: () -> Unit,
     onNotifications: () -> Unit,
+    onMaker: () -> Unit,
+    onMakerDone: () -> Unit,
 ) {
+    val maker = PhoneMaker.current
     SectionCard {
         SectionHeader("Finish setting up", "${checks.pending} left. AutoSwitch needs these to work in the background.")
         SetupRow(
             done = checks.canSwitch,
             icon = Icons.Rounded.DeveloperMode,
             title = when {
+                checks.wireless -> if (paired) "Start the built-in helper" else "Set up Wireless debugging"
                 checks.shizuku == ShizukuStatus.NO_PERMISSION -> "Allow Shizuku access"
-                !WirelessAdb.supported -> "Start Shizuku"
-                paired -> "Start the built-in helper"
-                else -> "Let AutoSwitch switch things"
+                else -> "Start Shizuku"
             },
             body = when {
+                checks.wireless && paired -> "It's paired but not running, so AutoSwitch can't switch anything yet."
+                checks.wireless -> "Lets AutoSwitch switch mobile data and Bluetooth. Pair once, no computer or other app needed. " +
+                    "(Or pick Shizuku under \"How it switches\".)"
                 checks.shizuku == ShizukuStatus.NO_PERMISSION -> "Shizuku is running. Allow AutoSwitch to use it."
-                !WirelessAdb.supported -> "Switches mobile data and Bluetooth for you."
-                paired -> "It's paired but not running, so AutoSwitch can't switch anything yet."
-                else -> "Pair the built-in helper with Wireless debugging once. No computer or other app needed. " +
-                    "(Or use Shizuku, see \"How it switches\".)"
+                else -> "Switches mobile data and Bluetooth for you. Shizuku+ works too." +
+                    if (WirelessAdb.supported) " (Or pick Wireless debugging under \"How it switches\".)" else ""
             },
             button = when {
+                checks.wireless -> if (paired) "Start" else "Set up"
                 checks.shizuku == ShizukuStatus.NO_PERMISSION -> "Allow"
-                !WirelessAdb.supported -> "Open"
-                paired -> "Start"
-                else -> "Set up"
+                else -> "Open"
             },
             onClick = onSwitching,
         )
-        SetupRow(checks.fine, Icons.Rounded.LocationOn, "Allow location", "Android only shares Wi-Fi names with apps that have it.", "Allow", onFine)
+        SetupRow(checks.fine, Icons.Rounded.LocationOn, "Allow location", "Android only shares Wi-Fi names with apps that have it. Pick \"While using the app\" first. The next page has \"Allow all the time\".", "Allow", onFine)
+        // One question at a time: the first one leads here.
         SetupRow(
-            checks.background, Icons.Rounded.LocationOn, "Allow location all the time",
-            "Needed to watch your place while Wi-Fi is off. Pick \"Allow all the time\".",
+            checks.background || !checks.fine, Icons.Rounded.LocationOn, "Allow location all the time",
+            "Reads the Wi-Fi name and watches your place while AutoSwitch is closed. Pick \"Allow all the time\" on the page that opens.",
             "Allow", onBackground,
         )
         SetupRow(
@@ -686,19 +713,30 @@ private fun SetupCard(
             "Lets Android restart the Wi-Fi watcher in the background. It costs nothing because AutoSwitch sleeps until Wi-Fi changes.",
             "Allow", onBattery,
         )
+        maker?.let {
+            SetupRow(checks.makerDone, Icons.Rounded.Bolt, "Let ${it.name} keep it running", it.steps, "Open", onMaker, onMakerDone)
+        }
         SetupRow(checks.notifications, Icons.Rounded.Notifications, "Allow notifications (optional)", "To tell you when it switches something.", "Allow", onNotifications)
     }
 }
 
 @Composable
-private fun SetupRow(done: Boolean, icon: ImageVector, title: String, body: String, button: String, onClick: () -> Unit) {
+private fun SetupRow(
+    done: Boolean, icon: ImageVector, title: String, body: String, button: String, onClick: () -> Unit,
+    onDone: (() -> Unit)? = null,
+) {
     if (done) return
     ListItem(
         colors = clearListItem,
         leadingContent = { Icon(icon, null, tint = MaterialTheme.colorScheme.primary) },
         headlineContent = { Text(title) },
         supportingContent = { Text(body) },
-        trailingContent = { FilledTonalButton(onClick = onClick) { Text(button) } },
+        trailingContent = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                FilledTonalButton(onClick = onClick) { Text(button) }
+                onDone?.let { TextButton(onClick = it) { Text("Done") } }
+            }
+        },
     )
 }
 
@@ -1283,6 +1321,8 @@ private fun MoreCard(notify: Boolean, onNotify: (Boolean) -> Unit) {
 @Composable
 private fun SwitchingCard(
     checks: Checks,
+    standIn: Boolean,
+    onChoose: (Switcher) -> Unit,
     paired: Boolean,
     adb: WirelessAdb.Status,
     onSetUp: () -> Unit,
@@ -1298,117 +1338,142 @@ private fun SwitchingCard(
     val autoRestart = remember(checks, adb) { WirelessAdb.restartsItself(ctx) }
     val stopped = remember(checks, adb) { WirelessAdb.stoppedByYou(ctx) }
     val localPort = remember(checks, adb) { WirelessAdb.localPortOn(ctx) }
-    val shizukuInstalled = remember(checks) { shizukuApp(ctx) != null }
+    val shizukuInstalled = remember(checks) { Shell.shizukuApp(ctx) != null }
     val busy = adb.phase == WirelessAdb.Phase.PAIRING || adb.phase == WirelessAdb.Phase.STARTING
     SectionCard {
         SectionHeader(
             "How it switches",
             "Android doesn't let apps switch mobile data, Bluetooth or Wi-Fi. AutoSwitch does it with ADB rights, " +
-                "through its built-in helper or through Shizuku.",
+                "through your phone's Wireless debugging or through Shizuku.",
         )
-        ListItem(
-            colors = clearListItem,
-            leadingContent = { Icon(Icons.Rounded.DeveloperMode, null, tint = MaterialTheme.colorScheme.primary) },
-            headlineContent = { Text("Built-in helper") },
-            supportingContent = {
-                Text(
-                    when {
-                        !WirelessAdb.supported -> "Needs Android 11 or newer. Use Shizuku instead."
-                        checks.helper && autoRestart ->
-                            "Running. After a restart it starts again by itself when you're home on Wi-Fi."
-                        checks.helper ->
-                            "Running. After a restart, turn on Wireless debugging and tap Start."
-                        checks.standby -> "Ready. Your phone stopped it, so it starts again when something needs switching."
-                        paired && stopped -> "You stopped it. Tap Start to run it again."
-                        paired && autoRestart ->
-                            "Paired, not running. It starts by itself when you're home on Wi-Fi, or tap Start."
-                        paired -> "Paired, not running. Turn on Wireless debugging, then tap Start."
-                        else -> "Pair once with Wireless debugging, on Wi-Fi. Like Shizuku, but built in."
-                    },
-                )
-            },
-            trailingContent = when {
-                !WirelessAdb.supported || checks.helper || busy -> null
-                paired -> { { FilledTonalButton(onClick = onStart) { Text("Start") } } }
-                else -> {
-                    {
-                        FilledTonalButton(onClick = onSetUp) {
-                            Text(if (adb.phase == WirelessAdb.Phase.WAITING) "Continue" else "Set up")
-                        }
-                    }
-                }
-            },
-        )
-        if (adb.phase != WirelessAdb.Phase.IDLE && !(adb.phase == WirelessAdb.Phase.READY && checks.helper && !adb.msg.contains("off again"))) {
-            Row(
-                Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (busy) {
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(10.dp))
-                }
-                Text(
-                    when (adb.phase) {
-                        WirelessAdb.Phase.WAITING -> "Follow the AutoSwitch notification. ${adb.msg}"
-                        else -> adb.msg
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (adb.phase == WirelessAdb.Phase.FAILED) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            val options = listOf(Switcher.HELPER to "Wireless debugging", Switcher.SHIZUKU to "Shizuku")
+            options.forEachIndexed { i, (s, label) ->
+                SegmentedButton(
+                    selected = checks.switcher == s,
+                    onClick = { onChoose(s) },
+                    enabled = s == Switcher.SHIZUKU || WirelessAdb.supported,
+                    shape = SegmentedButtonDefaults.itemShape(i, options.size),
+                ) { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
         }
-        // Pairing step: the code can also be typed here, with Settings and AutoSwitch side by side
-        // (Settings closes the code when you leave it, so the notification is the usual way).
-        if (WirelessAdb.supported && !paired && !busy && adb.phase != WirelessAdb.Phase.IDLE && wirelessOn) {
-            var code by remember { mutableStateOf("") }
-            Column(Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, bottom = 8.dp)) {
-                Text(
-                    "Or use split screen with Settings and type the code here:",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = code,
-                        onValueChange = { v -> code = v.filter(Char::isDigit).take(6) },
-                        label = { Text("Pairing code") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    FilledTonalButton(onClick = { onPair(code); code = "" }, enabled = code.length == 6) { Text("Pair") }
-                }
-            }
-        }
-        // Greyed out rather than hidden while it's busy, so the page doesn't jump under your finger.
-        if (WirelessAdb.supported && paired) {
-            Row(Modifier.padding(start = 44.dp)) {
-                TextButton(onClick = onPairAgain, enabled = !busy) { Text("Pair again") }
-                if (checks.helper || checks.standby) TextButton(onClick = onStop, enabled = !busy) { Text("Stop helper") }
-            }
-            SwitchRow(
-                Icons.Rounded.SettingsEthernet, "Restart without Wi-Fi",
-                "For phones that keep stopping the helper, like OnePlus. Keeps a debugging port open until the phone restarts. " +
-                    "Others on your Wi-Fi can find that port, but can't use it unless you allow them, " +
-                    "so never accept a USB debugging request you didn't expect.",
-                localPort, onLocalPort, enabled = !busy,
+        if (!WirelessAdb.supported) {
+            Text(
+                "Wireless debugging needs Android 11 or newer.",
+                Modifier.padding(horizontal = 16.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        HorizontalDivider(Modifier.padding(vertical = 4.dp, horizontal = 16.dp))
+        if (checks.wireless) {
+            ListItem(
+                colors = clearListItem,
+                leadingContent = { Icon(Icons.Rounded.DeveloperMode, null, tint = MaterialTheme.colorScheme.primary) },
+                headlineContent = { Text("Built-in helper") },
+                supportingContent = {
+                    Text(
+                        when {
+                            checks.helper && autoRestart ->
+                                "Running. After a restart it starts again by itself when you're home on Wi-Fi."
+                            checks.helper ->
+                                "Running. After a restart, turn on Wireless debugging and tap Start."
+                            checks.standby -> "Ready. Your phone stopped it, so it starts again when something needs switching."
+                            paired && stopped -> "You stopped it. Tap Start to run it again."
+                            paired && autoRestart ->
+                                "Paired, not running. It starts by itself when you're home on Wi-Fi, or tap Start."
+                            paired -> "Paired, not running. Turn on Wireless debugging, then tap Start."
+                            else -> "Pair once, on Wi-Fi. Like Shizuku, but built in."
+                        },
+                    )
+                },
+                trailingContent = when {
+                    checks.helper || busy -> null
+                    paired -> { { FilledTonalButton(onClick = onStart) { Text("Start") } } }
+                    else -> {
+                        {
+                            FilledTonalButton(onClick = onSetUp) {
+                                Text(if (adb.phase == WirelessAdb.Phase.WAITING) "Continue" else "Set up")
+                            }
+                        }
+                    }
+                },
+            )
+            if (adb.phase != WirelessAdb.Phase.IDLE && !(adb.phase == WirelessAdb.Phase.READY && checks.helper && !adb.msg.contains("off again"))) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                    }
+                    Text(
+                        when (adb.phase) {
+                            WirelessAdb.Phase.WAITING -> "Follow the AutoSwitch notification. ${adb.msg}"
+                            else -> adb.msg
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (adb.phase == WirelessAdb.Phase.FAILED) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            // Pairing step: the code can also be typed here, with Settings and AutoSwitch side by side
+            // (Settings closes the code when you leave it, so the notification is the usual way).
+            if (!paired && !busy && adb.phase != WirelessAdb.Phase.IDLE && wirelessOn) {
+                var code by remember { mutableStateOf("") }
+                Column(Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, bottom = 8.dp)) {
+                    Text(
+                        "Or use split screen with Settings and type the code here:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = code,
+                            onValueChange = { v -> code = v.filter(Char::isDigit).take(6) },
+                            label = { Text("Pairing code") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        FilledTonalButton(onClick = { onPair(code); code = "" }, enabled = code.length == 6) { Text("Pair") }
+                    }
+                }
+            }
+            // Greyed out rather than hidden while it's busy, so the page doesn't jump under your finger.
+            if (paired) {
+                Row(Modifier.padding(start = 44.dp)) {
+                    TextButton(onClick = onPairAgain, enabled = !busy) { Text("Pair again") }
+                    if (checks.helper || checks.standby) TextButton(onClick = onStop, enabled = !busy) { Text("Stop helper") }
+                }
+                SwitchRow(
+                    Icons.Rounded.SettingsEthernet, "Restart without Wi-Fi",
+                    "For phones that keep stopping the helper, like OnePlus. Keeps a debugging port open until the phone restarts. " +
+                        "Others on your Wi-Fi can find that port, but can't use it unless you allow them, " +
+                        "so never accept a USB debugging request you didn't expect.",
+                    localPort, onLocalPort, enabled = !busy,
+                )
+            }
+            HorizontalDivider(Modifier.padding(vertical = 4.dp, horizontal = 16.dp))
+        }
         ListItem(
             colors = clearListItem,
             leadingContent = { Icon(Icons.Rounded.AdminPanelSettings, null, tint = MaterialTheme.colorScheme.primary) },
-            headlineContent = { Text("Shizuku") },
+            headlineContent = { Text(if (checks.wireless) "Backup: Shizuku" else "Shizuku") },
             supportingContent = {
                 Text(
                     when (checks.shizuku) {
-                        ShizukuStatus.READY ->
-                            if (checks.helper) "Running and allowed. Used if the helper stops." else "Running and allowed."
+                        ShizukuStatus.READY -> when {
+                            !checks.wireless -> "Running and allowed."
+                            standIn && !checks.helper -> "Switching for now, until Wireless debugging works again."
+                            else -> "Ready. It steps in by itself while Wireless debugging isn't working."
+                        }
                         ShizukuStatus.NO_PERMISSION -> "Running, but AutoSwitch isn't allowed to use it yet."
-                        ShizukuStatus.NOT_RUNNING -> "Not running. Optional if the built-in helper is set up."
+                        ShizukuStatus.NOT_RUNNING ->
+                            if (checks.wireless) "Optional. If it's running, it steps in while Wireless debugging isn't working."
+                            else "Not running. Start it, and AutoSwitch does any switching it missed."
                     },
                 )
             },

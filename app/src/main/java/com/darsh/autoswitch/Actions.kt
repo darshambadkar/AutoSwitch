@@ -1,31 +1,77 @@
 package com.darsh.autoswitch
 
-/** [notReady]: nothing was tried, as neither the helper nor Shizuku could switch. */
+import android.content.Context
+import android.os.SystemClock
+import kotlinx.coroutines.delay
+
+/** [notReady]: neither the helper nor Shizuku could be used, so this is done once one is back. [message] says why it failed, or when it takes effect. */
 data class ActionResult(val toggle: Toggle, val mode: Mode, val ok: Boolean, val message: String, val notReady: Boolean = false)
 
 object Actions {
 
-    /** Runs the chosen switches. Mobile data goes last so a dropped link can't cut us off mid-way. */
-    suspend fun run(actions: Map<Toggle, Mode>): List<ActionResult> {
+    /**
+     * Runs the chosen switches, then checks that the phone really changed: some phones accept a
+     * command and do nothing. Mobile data goes last so a dropped link can't cut us off mid-way.
+     */
+    suspend fun run(ctx: Context, actions: Map<Toggle, Mode>): List<ActionResult> {
         val todo = actions.filterValues { it != Mode.SKIP }
             .entries.sortedBy { if (it.key == Toggle.MOBILE_DATA) 1 else 0 }
         if (todo.isEmpty()) return emptyList()
 
+        val saver = actions[Toggle.BATTERY_SAVER]
+        if (saver != null && saver != Mode.SKIP) UnplugService.cancel(ctx)
+
         if (Shell.ready() == null) {
             val why = when {
+                Shell.helperChosen && WirelessAdb.paired(ctx) -> "the Wireless debugging helper isn't running"
                 Shell.shizukuStatus() == ShizukuStatus.NO_PERMISSION -> "AutoSwitch has no Shizuku permission"
-                WirelessAdb.paired(App.context) -> "the helper isn't running"
-                else -> "set up the helper or Shizuku"
+                Shell.helperChosen -> "Wireless debugging isn't set up"
+                else -> "Shizuku isn't running"
             }
             return todo.map { ActionResult(it.key, it.value, false, why, notReady = true) }
         }
 
-        return todo.map { (t, m) ->
-            val r = Shell.firstWorking(Commands.forToggle(t, m == Mode.ON))
-            val msg = if (r.ok) "" else (r.err.ifBlank { r.out }.ifBlank { "exit ${r.code}" }).take(120)
-            ActionResult(t, m, r.ok, msg)
+        val results = todo.associateTo(LinkedHashMap()) { (t, m) -> t to tryCommands(t, m, 0) }
+        fun unchanged() = results.values.filter { it.ok && Platform.isOn(ctx, it.toggle) == (it.mode != Mode.ON) }
+
+        // Android never turns Battery Saver on while charging, so don't wait long for that one.
+        fun needsUnplug(r: ActionResult) = r.toggle == Toggle.BATTERY_SAVER && r.mode == Mode.ON && Platform.charging(ctx)
+
+        waitUntil(1_000) { unchanged().isEmpty() }
+        waitUntil(SETTLE_MS) { unchanged().all(::needsUnplug) }
+        val stuck = unchanged().filter { it.toggle != Toggle.BATTERY_SAVER }
+        if (stuck.isNotEmpty()) {
+            // It said yes but nothing happened, so try the other way of doing it.
+            for (r in stuck) tryCommands(r.toggle, r.mode, 1).let { if (it.notReady) results[r.toggle] = it }
+            waitUntil(SETTLE_MS) { unchanged().all(::needsUnplug) }
         }
+        for (r in unchanged()) {
+            results[r.toggle] = if (needsUnplug(r)) {
+                UnplugService.await(ctx)
+                r.copy(message = "once you unplug the charger")
+            } else {
+                r.copy(ok = false, message = "the phone ignored it")
+            }
+        }
+        return results.values.toList()
     }
+
+    /** Runs the commands for [t] from number [from] on, until one is accepted. */
+    private suspend fun tryCommands(t: Toggle, m: Mode, from: Int): ActionResult {
+        val r = Shell.firstWorking(Commands.forToggle(t, m == Mode.ON).drop(from))
+        if (r.ok) return ActionResult(t, m, true, "")
+        // The helper or Shizuku may have been stopped while we were switching. Then this is caught up later too.
+        if (!Shell.available()) return ActionResult(t, m, false, "it was stopped halfway", notReady = true)
+        return ActionResult(t, m, false, r.err.ifBlank { r.out }.ifBlank { "exit ${r.code}" }.take(120))
+    }
+
+    private suspend fun waitUntil(timeoutMs: Long, done: () -> Boolean) {
+        val end = SystemClock.elapsedRealtime() + timeoutMs
+        while (!done() && SystemClock.elapsedRealtime() < end) delay(150)
+    }
+
+    /** Wi-Fi and Bluetooth can take a few seconds to change on a busy phone. */
+    private const val SETTLE_MS = 5_000L
 
     fun describe(actions: Map<Toggle, Mode>): String =
         actions.filterValues { it != Mode.SKIP }.entries
@@ -36,6 +82,10 @@ object Actions {
     fun summarize(results: List<ActionResult>): String =
         results.joinToString(", ") { r ->
             val s = "${r.toggle.label} ${if (r.mode == Mode.ON) "on" else "off"}"
-            if (r.ok) s else "$s failed (${r.message})"
+            when {
+                !r.ok -> "$s failed (${r.message})"
+                r.message.isNotEmpty() -> "$s ${r.message}"
+                else -> s
+            }
         }.ifEmpty { "Nothing to switch" }
 }

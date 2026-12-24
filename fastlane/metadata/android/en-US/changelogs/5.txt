@@ -2,3 +2,4 @@ First public release.
 • Switches mobile data, Bluetooth, Wi-Fi, Battery Saver and Location when you leave or get back to your Wi-Fi.
 • Turning Wi-Fi off at home doesn't count as leaving; an optional place can be used instead.
 • Optional sleep time that stops everything overnight.
+• If Shizuku was stopped, it catches up as soon as Shizuku is back.

@@ -73,8 +73,8 @@ data class StateInfo(
     val detail: String = "",
 )
 
-/** Switching that couldn't be done because neither the helper nor Shizuku was running. */
-enum class Missed { BEDTIME, WAKE, HOME, AWAY }
+/** Switching that couldn't be done because nothing was there to do it, or that waits for the charger. */
+enum class Missed { BEDTIME, WAKE, HOME, AWAY, UNPLUG }
 
 data class LogEntry(val time: Long, val title: String, val detail: String, val ok: Boolean)
 
@@ -102,6 +102,32 @@ object Store {
     val state: StateFlow<StateInfo> = _state.asStateFlow()
     val log: StateFlow<List<LogEntry>> = _log.asStateFlow()
 
+    private val _switcher = MutableStateFlow(Switcher.SHIZUKU)
+
+    /** What you chose under How it switches. */
+    val switcher: StateFlow<Switcher> = _switcher.asStateFlow()
+
+    private val _standIn = MutableStateFlow(false)
+
+    /** Wireless debugging is chosen but didn't work, so Shizuku does the switching until it does. */
+    val standIn: StateFlow<Boolean> = _standIn.asStateFlow()
+
+    @Synchronized
+    fun setSwitcher(s: Switcher) {
+        prefs.edit().putString("switcher", s.name).remove("stand_in").commit()
+        _standIn.value = false
+        _switcher.value = s
+    }
+
+    /** Returns whether that's a change. */
+    @Synchronized
+    fun setStandIn(on: Boolean): Boolean {
+        if (on == _standIn.value) return false
+        prefs.edit().putBoolean("stand_in", on).commit()
+        _standIn.value = on
+        return true
+    }
+
     fun init(context: Context) {
         if (::prefs.isInitialized) return
         prefs = context.getSharedPreferences("autoswitch", Context.MODE_PRIVATE)
@@ -114,6 +140,9 @@ object Store {
         )
         _log.value = readLog()
         _sleepActive.value = prefs.getBoolean("sleep_active", false)
+        _standIn.value = prefs.getBoolean("stand_in", false)
+        val chosen = prefs.getString("switcher", null)?.let { runCatching { Switcher.valueOf(it) }.getOrNull() }
+        if (chosen != null) _switcher.value = chosen else setSwitcher(Shell.firstChoice(context))
     }
 
     // ---------- settings ----------
@@ -227,6 +256,19 @@ object Store {
     }
 
     private const val MISSED_TTL_MS = 12 * 60 * 60 * 1_000L
+
+    // ---------- Battery Saver waiting for the charger to be unplugged ----------
+
+    var saverWaiting: Boolean
+        get() = prefs.getBoolean("saver_waiting", false)
+        set(on) {
+            if (on != saverWaiting) prefs.edit().putBoolean("saver_waiting", on).commit()
+        }
+
+    /** You went through your phone maker's own background settings (Android can't tell us if you did). */
+    var makerDone: Boolean
+        get() = prefs.getBoolean("maker_done", false)
+        set(on) = prefs.edit().putBoolean("maker_done", on).apply()
 
     // ---------- activity log ----------
 

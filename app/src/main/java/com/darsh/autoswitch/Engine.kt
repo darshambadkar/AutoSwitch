@@ -20,7 +20,7 @@ object Engine {
             val prev = Store.state.value.presence
             Store.setPresence(Presence.HOME, ssid)
             if (prev != Presence.HOME) {
-                val results = Actions.run(s.returnActions)
+                val results = Actions.run(ctx, s.returnActions)
                 remember(Missed.HOME, results)
                 report(ctx, s, "Back on $ssid", results, Notifications.ID_RETURN)
                 Notifications.cancel(ctx, Notifications.ID_LEAVE)
@@ -40,7 +40,7 @@ object Engine {
             // Dropping the geofence means Play services does no location work for us while away.
             Geo.remove(ctx)
             Store.setWifiOffAtHome(false)
-            val results = Actions.run(s.leaveActions)
+            val results = Actions.run(ctx, s.leaveActions)
             remember(Missed.AWAY, results)
             report(ctx, s, reason, results, Notifications.ID_LEAVE)
             Notifications.cancel(ctx, Notifications.ID_RETURN)
@@ -51,7 +51,11 @@ object Engine {
     /** Notes switching that couldn't happen, for [catchUp]. Newer switching replaces what was noted before. */
     fun remember(what: Missed, results: List<ActionResult>) {
         // Coming or going right after sleep time doesn't undo the wake-up switches still to do.
-        val keep = if (what == Missed.HOME || what == Missed.AWAY) Store.missed intersect setOf(Missed.WAKE) else emptySet()
+        val keep = when (what) {
+            Missed.HOME, Missed.AWAY -> Store.missed intersect setOf(Missed.WAKE, Missed.UNPLUG)
+            Missed.UNPLUG -> Store.missed
+            else -> emptySet()
+        }
         Store.setMissed(if (results.any(ActionResult::notReady)) keep + what else keep)
     }
 
@@ -64,18 +68,33 @@ object Engine {
             val s = Store.settings.value
             if (!s.enabled) return
             val presence = Store.state.value.presence
-            var actions = emptyMap<Toggle, Mode>()
+            var actions = if (Missed.UNPLUG in missed) SAVER_ON else emptyMap()
             if (Store.sleepActive.value) {
-                if (Missed.BEDTIME in missed) actions = s.sleepActions
+                if (Missed.BEDTIME in missed) actions = actions + s.sleepActions.filterValues { it != Mode.SKIP }
             } else {
-                if (Missed.WAKE in missed) actions = s.effectiveWakeActions
+                if (Missed.WAKE in missed) actions = actions + s.effectiveWakeActions.filterValues { it != Mode.SKIP }
                 if (Missed.HOME in missed && presence == Presence.HOME) actions = actions + s.returnActions.filterValues { it != Mode.SKIP }
                 if (Missed.AWAY in missed && presence == Presence.AWAY) actions = actions + s.leaveActions.filterValues { it != Mode.SKIP }
             }
-            val results = Actions.run(actions)
+            val results = Actions.run(ctx, actions)
             if (results.isEmpty()) return
+            if (results.any(ActionResult::notReady)) Store.setMissed(missed) // it stopped again: next time
             Notifications.cancel(ctx, Notifications.ID_PROBLEM)
             report(ctx, s, "Caught up on missed switching", results, Notifications.ID_RETURN)
+        }
+    }
+
+    private val SAVER_ON = mapOf(Toggle.BATTERY_SAVER to Mode.ON)
+
+    /** The charger was unplugged, so Battery Saver can come on now. */
+    suspend fun onUnplugged(ctx: Context) {
+        mutex.withLock {
+            if (!Store.saverWaiting) return
+            Store.saverWaiting = false
+            val results = Actions.run(ctx, SAVER_ON)
+            if (Store.saverWaiting) return // plugged in again already, so it's waiting again
+            remember(Missed.UNPLUG, results)
+            report(ctx, Store.settings.value, "Charger unplugged", results, Notifications.ID_SLEEP)
         }
     }
 
@@ -85,8 +104,8 @@ object Engine {
         Store.log(title, text, ok)
         if (results.any(ActionResult::notReady)) {
             Notifications.post(
-                ctx, Notifications.ID_PROBLEM, "AutoSwitch couldn't switch anything",
-                "${results.first().message.replaceFirstChar { it.uppercase() }}. Once that's sorted, it catches up by itself.",
+                ctx, Notifications.ID_PROBLEM, "AutoSwitch couldn't switch ${if (results.any { it.ok }) "everything" else "anything"}",
+                "${results.first(ActionResult::notReady).message.replaceFirstChar { it.uppercase() }}. Once that's sorted, it catches up by itself.",
             )
         } else if (!ok) {
             Notifications.post(ctx, Notifications.ID_PROBLEM, "AutoSwitch couldn't switch everything", text)
@@ -103,7 +122,12 @@ object Engine {
         // Start or end sleep time if the clock says so, and set the alarm for the next change.
         val woke = Sleep.sync(ctx)
         val s = Store.settings.value
-        if (!s.enabled) Store.setMissed(emptySet())
+        if (!s.enabled) {
+            Store.setMissed(emptySet())
+            UnplugService.cancel(ctx)
+        } else if (Store.saverWaiting) {
+            UnplugService.start(ctx) // e.g. after a restart
+        }
         if (!s.enabled || Store.sleepActive.value) {
             // Off or asleep: nothing is registered, so nothing can wake AutoSwitch except its one alarm.
             Geo.remove(ctx)

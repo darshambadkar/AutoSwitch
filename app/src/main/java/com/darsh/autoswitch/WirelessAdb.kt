@@ -231,7 +231,7 @@ object WirelessAdb {
     }
 
     suspend fun refreshStandby(ctx: Context) {
-        _standby.value = supported && paired(ctx) && !stoppedByYou(ctx) && localReady(ctx)
+        _standby.value = Shell.helperChosen && supported && paired(ctx) && !stoppedByYou(ctx) && localReady(ctx)
     }
 
     /** After your phone ended the helper: checks AutoSwitch can still sign in, without starting anything. */
@@ -638,7 +638,7 @@ object WirelessAdb {
      * otherwise when you're home on Wi-Fi.
      */
     suspend fun mayAutoStart(ctx: Context): Boolean =
-        supported && paired(ctx) && !stoppedByYou(ctx) &&
+        Shell.helperChosen && supported && paired(ctx) && !stoppedByYou(ctx) &&
             (localReady(ctx) || (homeOnWifi(ctx) && System.currentTimeMillis() - lastAutoFail > 5 * 60_000))
 
     /** Whether AutoSwitch can start the helper after a restart without you switching anything on. */
@@ -653,8 +653,32 @@ object WirelessAdb {
         Helper.stop(ctx)
     }
 
+    /** Your choice under How it switches. The one you didn't choose is left alone, so it uses no battery. */
+    fun choose(ctx: Context, s: Switcher) {
+        val app = ctx.applicationContext
+        if (s == Store.switcher.value) return
+        Store.setSwitcher(s)
+        if (s == Switcher.SHIZUKU) {
+            stopSetup(app)
+            Notifications.cancel(app, Notifications.ID_HELPER)
+            _standby.value = false
+            if (inFlight?.isActive != true) _status.value = Status()
+            scope.launch { Helper.stop(app) }
+        } else if (supported && paired(app)) {
+            HelperSetupService.start(app)
+        }
+        // Whichever it is now may already be up, with some switching left to do.
+        WatcherService.instance?.switcherReady()
+        scope.launch { Engine.catchUp(app) }
+    }
+
     /** The helper is running: hear about it if it dies, and do any switching that was missed. */
     private fun up(ctx: Context) {
+        if (!Shell.helperChosen) { // you chose Shizuku while it was starting
+            scope.launch { Helper.stop(ctx) }
+            return
+        }
+        Shell.helperWorks()
         keepWatch(ctx)
         WatcherService.instance?.switcherReady()
         scope.launch { Engine.catchUp(ctx) }
@@ -672,7 +696,7 @@ object WirelessAdb {
                 keepWatch(ctx)
                 return@launch
             }
-            if (changingPort || inFlight?.isActive == true || stoppedByYou(ctx) || !paired(ctx)) return@launch
+            if (!Shell.helperChosen || changingPort || inFlight?.isActive == true || stoppedByYou(ctx) || !paired(ctx)) return@launch
             if (_status.value.phase == Phase.READY) _status.value = Status(Phase.IDLE) // it said "The helper is running."
             prefs(ctx).edit().putBoolean("was_stopped", true).apply()
             if (localPortOn(ctx)) {
@@ -721,7 +745,7 @@ object WirelessAdb {
      */
     fun autoStart(ctx: Context, byUser: Boolean = false) {
         val app = ctx.applicationContext
-        if (!supported || !paired(app) || stoppedByYou(app) || Helper.watched || inFlight?.isActive == true) return
+        if (!Shell.helperChosen || !supported || !paired(app) || stoppedByYou(app) || Helper.watched || inFlight?.isActive == true) return
         if (!byUser && System.currentTimeMillis() - lastAutoFail < 5 * 60_000) return
         scope.launch {
             val v = Helper.ping(app)
@@ -747,7 +771,10 @@ object WirelessAdb {
             }
             val needsYou = !wirelessOn(app) && !restartsItself(app)
             if (!needsYou) retryLater(app)
-            if (Shell.shizukuStatus() == ShizukuStatus.READY) return@launch
+            if (Shell.shizukuStatus() == ShizukuStatus.READY) {
+                Shell.shizukuStandsIn()
+                return@launch
+            }
             val boot = runCatching { Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT) }.getOrDefault(-1)
             val p = prefs(app)
             if (!byUser && p.getInt("told_boot", -2) == boot) return@launch
@@ -828,7 +855,7 @@ object WirelessAdb {
     }
 
     private fun stopSetup(ctx: Context) {
-        observer?.let { ctx.contentResolver.unregisterContentObserver(it) }
+        observer?.let { ctx.applicationContext.contentResolver.unregisterContentObserver(it) }
         observer = null
     }
 
@@ -919,7 +946,7 @@ object WirelessAdb {
             val canTurnOff = global(ctx, Settings.Global.ADB_ENABLED)
             _status.value = Status(
                 Phase.READY,
-                "The helper is running. AutoSwitch no longer needs Shizuku." +
+                "The helper is running." +
                     if (canTurnOff) " You can turn Wireless debugging off again." else "",
             )
             Store.log("Built-in helper set up", "Paired with Wireless debugging and started the helper.")
