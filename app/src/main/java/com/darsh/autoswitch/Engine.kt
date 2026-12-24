@@ -4,7 +4,12 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -57,6 +62,7 @@ object Engine {
             else -> emptySet()
         }
         Store.setMissed(if (results.any(ActionResult::notReady)) keep + what else keep)
+        if (results.none(ActionResult::notReady)) laterTries = 0
     }
 
     /** The helper or Shizuku is back: does the switching that was missed, unless you've come or gone since. */
@@ -81,6 +87,23 @@ object Engine {
             if (results.any(ActionResult::notReady)) Store.setMissed(missed) // it stopped again: next time
             Notifications.cancel(ctx, Notifications.ID_PROBLEM)
             report(ctx, s, "Caught up on missed switching", results, Notifications.ID_RETURN)
+        }
+    }
+
+    private val later = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    @Volatile private var laterTries = 0
+    @Volatile private var laterJob: Job? = null
+
+    /** Android wasn't ready for some switching: try again in a minute, a few times at most to save battery. */
+    fun catchUpSoon(ctx: Context) {
+        val app = ctx.applicationContext
+        if (laterJob?.isActive == true || laterTries >= 5) return
+        laterJob = later.launch {
+            delay(60_000)
+            laterTries++
+            laterJob = null // so that this try can ask for another one
+            catchUp(app)
+            if (Store.missed.isEmpty()) laterTries = 0
         }
     }
 
