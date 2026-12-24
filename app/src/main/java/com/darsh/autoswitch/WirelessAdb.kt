@@ -17,6 +17,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.service.quicksettings.TileService
 import android.util.AtomicFile
 import androidx.core.app.NotificationCompat
@@ -36,6 +39,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -51,9 +55,9 @@ import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import java.io.File
 import java.io.IOException
 import java.math.BigInteger
-import java.net.BindException
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.ServerSocket
 import java.net.Socket
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
@@ -387,20 +391,37 @@ object WirelessAdb {
         return knock()?.also { p.edit().putBoolean("knock", true).apply() }
     }
 
-    private suspend fun knock(): Found? = listening().firstOrNull(::speaksAdb)?.let { Found(HOST, it) }
+    private suspend fun knock(): Found? {
+        val silent = mutableListOf<Int>()
+        firstListening { port ->
+            if (speaksAdb(port, 2_000)) return@firstListening Found(HOST, port)
+            silent += port
+            null
+        }?.let { return it }
+        // A phone that's very busy, like right after a restart, can take a few seconds to answer.
+        return withContext(Dispatchers.IO) { silent.firstOrNull { speaksAdb(it, 10_000) } }?.let { Found(HOST, it) }
+    }
 
-    /** Ports something on this phone listens on, in the range Android picks from. Doesn't connect to any of them. */
-    private suspend fun listening(): List<Int> = withContext(Dispatchers.IO) {
-        AUTO_PORTS.filter { port ->
-            runCatching { ServerSocket().use { it.bind(InetSocketAddress(HOST, port), 1) } }.exceptionOrNull() is BindException
+    /**
+     * Gives [use] each port something on this phone listens on, in the range Android picks from, until it
+     * returns something. Linux gives listeners odd ports if it can, so those go first.
+     */
+    private suspend fun <T : Any> firstListening(use: (Int) -> T?): T? = withContext(Dispatchers.IO) {
+        val here = InetAddress.getByName(HOST)
+        for (first in listOf(AUTO_PORTS.first + 1, AUTO_PORTS.first)) {
+            for (port in first..AUTO_PORTS.last step 2) {
+                ensureActive()
+                if (taken(here, port)) use(port)?.let { return@withContext it }
+            }
         }
+        null
     }
 
     /** Says hello the way ADB does. Wireless debugging answers by asking for a secure connection. */
-    private fun speaksAdb(port: Int): Boolean = runCatching {
+    private fun speaksAdb(port: Int, ms: Int): Boolean = runCatching {
         Socket().use { s ->
             s.connect(InetSocketAddress(HOST, port), 1_000)
-            s.soTimeout = 2_000
+            s.soTimeout = ms
             s.getOutputStream().write(AdbProtocol.generateConnect(Build.VERSION.SDK_INT))
             val reply = ByteArray(4)
             java.io.DataInputStream(s.getInputStream()).readFully(reply)
@@ -419,7 +440,21 @@ object WirelessAdb {
     }
 
     private suspend fun taken(host: String, port: Int): Boolean = withContext(Dispatchers.IO) {
-        runCatching { ServerSocket().use { it.bind(InetSocketAddress(host, port), 1) } }.exceptionOrNull() is BindException
+        runCatching { taken(InetAddress.getByName(host), port) }.getOrDefault(false)
+    }
+
+    /** If something listens on [port]. Straight system calls, because [firstListening] does this thousands of times. */
+    private fun taken(address: InetAddress, port: Int): Boolean {
+        val fd = Os.socket(if (address is Inet6Address) OsConstants.AF_INET6 else OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0)
+        return try {
+            Os.setsockoptInt(fd, OsConstants.SOL_SOCKET, OsConstants.SO_REUSEADDR, 1) // old, closed connections don't count
+            Os.bind(fd, address, port)
+            false
+        } catch (e: ErrnoException) {
+            e.errno == OsConstants.EADDRINUSE
+        } finally {
+            Os.close(fd)
+        }
     }
 
     private fun tryConnect(mg: Manager, port: Int, host: String = HOST): Boolean = try {
@@ -651,6 +686,7 @@ object WirelessAdb {
         prefs(ctx).edit().putBoolean("stopped", true).apply()
         _standby.value = false
         Helper.stop(ctx)
+        if (_status.value.phase == Phase.READY) _status.value = Status() // it said "The helper is running."
     }
 
     /** Your choice under How it switches. The one you didn't choose is left alone, so it uses no battery. */
@@ -972,16 +1008,17 @@ object WirelessAdb {
     private suspend fun pairByKnocking(ctx: Context, code: String) {
         val mg = mgr(ctx)
         var closest: Exception? = null
-        for (port in listening()) {
+        val paired = firstListening { port ->
             try {
                 mg.pair(HOST, port, code)
-                prefs(ctx).edit().putBoolean("knock", true).apply()
-                return
+                true
             } catch (e: Exception) {
                 if (looksLikeWrongCode(e)) closest = e
+                null
             }
         }
-        throw closest ?: SetupError("Couldn't find the pairing code screen. Open \"Pair device with pairing code\" and try again.")
+        if (paired == null) throw closest ?: SetupError("Couldn't find the pairing code screen. Open \"Pair device with pairing code\" and try again.")
+        prefs(ctx).edit().putBoolean("knock", true).apply()
     }
 
     /** adbd just drops the connection when the code is wrong, so these are what a wrong code looks like. */
