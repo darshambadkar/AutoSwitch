@@ -2,7 +2,7 @@ package com.darsh.autoswitch
 
 /**
  * Every shell command AutoSwitch runs. The built-in helper refuses anything that isn't listed here,
- * so even a stolen helper secret could only flip these switches.
+ * so even a stolen helper secret could only flip these switches and give AutoSwitch what its setup asks for.
  *
  * Kept free of Android classes: the helper loads this from the APK inside a plain app_process.
  */
@@ -39,11 +39,38 @@ object Commands {
     val WIFI_STATUS = listOf("cmd", "wifi", "status")
     val WIFI_DUMPSYS = listOf("sh", "-c", "dumpsys wifi | grep -m 3 'mWifiInfo SSID'")
 
+    private const val APP = "com.darsh.autoswitch"
+
+    /** Says APPLY_RESTRICTION if the app that installed AutoSwitch kept "Allow all the time" (location) from it. */
+    val LOCATION_FLAGS = listOf("sh", "-c", "dumpsys package $APP | grep -m 1 'ACCESS_BACKGROUND_LOCATION: granted'")
+
+    private fun grant(permission: String) = listOf("pm", "grant", APP, "android.permission.$permission")
+
+    // What the setup card's Allow buttons run once there's something to run them with.
+    val ALLOW_LOCATION = listOf(grant("ACCESS_FINE_LOCATION"), grant("ACCESS_COARSE_LOCATION"), grant("ACCESS_BACKGROUND_LOCATION"))
+    val ALLOW_NOTIFICATIONS = listOf(grant("POST_NOTIFICATIONS"))
+    val ALLOW_BATTERY = listOf(listOf("dumpsys", "deviceidle", "whitelist", "+$APP"))
+
+    /**
+     * Installs AutoSwitch's own APK over itself, the normal way, which lifts that restriction and keeps
+     * everything. Then allows location and opens AutoSwitch again. Android closes AutoSwitch to install
+     * it, so this runs on its own.
+     */
+    val REINSTALL = listOf(
+        "sh", "-c",
+        "setsid sh -c 'pm install -r \"\$(pm path $APP | head -n 1 | cut -d: -f2)\"; " +
+            ALLOW_LOCATION.joinToString("; ") { it.joinToString(" ") } +
+            "; am start -n $APP/.ui.MainActivity' </dev/null >/dev/null 2>&1 &",
+    )
+
     private val allowed: Set<List<String>> by lazy {
         buildSet {
             for (t in Toggle.entries) for (on in listOf(true, false)) addAll(forToggle(t, on))
             add(WIFI_STATUS)
             add(WIFI_DUMPSYS)
+            add(LOCATION_FLAGS)
+            add(REINSTALL)
+            addAll(ALLOW_LOCATION + ALLOW_NOTIFICATIONS + ALLOW_BATTERY)
         }
     }
 

@@ -44,6 +44,13 @@ Package `com.darsh.autoswitch`
    work on your phone.
 5. Turn AutoSwitch on with the switch at the top.
 
+Once Wireless debugging or Shizuku is set up, the other **Allow** buttons need no more steps: AutoSwitch
+allows itself what you tapped.
+
+**"Allow all the time" is missing?** Some installer apps keep that choice from the apps they install. Set up
+Wireless debugging or Shizuku first, then tap **Allow** in AutoSwitch: it installs itself again the normal
+way, keeps your settings and turns it on. Or install the APK again with your phone's own installer.
+
 Don't force-stop AutoSwitch: that stops the Wi-Fi watcher until you open the app again.
 
 ## How it switches: Wireless debugging or Shizuku

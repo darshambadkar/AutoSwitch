@@ -110,6 +110,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.darsh.autoswitch.Actions
+import com.darsh.autoswitch.Commands
 import com.darsh.autoswitch.Engine
 import com.darsh.autoswitch.Geo
 import com.darsh.autoswitch.Helper
@@ -129,6 +130,7 @@ import com.darsh.autoswitch.Toggle
 import com.darsh.autoswitch.WifiHelper
 import com.darsh.autoswitch.WatcherService
 import com.darsh.autoswitch.WirelessAdb
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 import androidx.compose.material3.Surface
@@ -277,10 +279,38 @@ fun MainScreen(tick: Int) {
         if (granted && !Perms.backgroundLocation(ctx)) requestBackground()
     }
 
-    val requestFine = {
-        askedAt = SystemClock.elapsedRealtime()
-        fineLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+    /** With the helper or Shizuku there, AutoSwitch can allow itself what you tapped Allow for. If that fails, [ask] Android. */
+    fun allow(commands: List<List<String>>, done: () -> Boolean, ask: () -> Unit) {
+        if (!checks.canSwitch) return ask()
+        scope.launch {
+            if (Shell.ready() != null) commands.forEach { Shell.exec(it) }
+            localTick++
+            rearm()
+            if (!done()) ask()
+        }
     }
+
+    fun askLocation() {
+        allow(Commands.ALLOW_LOCATION, { Perms.backgroundLocation(ctx) }) {
+            scope.launch {
+                // Some installer apps keep "Allow all the time" from what they install: Android then refuses it to everyone.
+                if (Shell.available() && Shell.exec(Commands.LOCATION_FLAGS).out.contains("APPLY_RESTRICTION")) {
+                    toast("The app you installed AutoSwitch with blocked this. AutoSwitch installs itself again and is back in a moment.")
+                    delay(3_000) // time to read that
+                    Shell.exec(Commands.REINSTALL)
+                    delay(60_000)
+                    // Still here, so it wasn't installed again.
+                    toast("That didn't work. Install the APK again with your phone's own installer.")
+                } else if (Perms.fineLocation(ctx)) {
+                    requestBackground()
+                } else {
+                    askedAt = SystemClock.elapsedRealtime()
+                    fineLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                }
+            }
+        }
+    }
+    val requestFine: () -> Unit = { askLocation() }
 
     val openShizuku: () -> Unit = {
         when (checks.shizuku) {
@@ -346,7 +376,7 @@ fun MainScreen(tick: Int) {
                         },
                         onFine = requestFine,
                         onBackground = {
-                            if (!checks.fine) requestFine() else requestBackground()
+                            askLocation()
                         },
                         onLocationOn = {
                             settingsLauncher.launch(Intent(SystemSettings.ACTION_LOCATION_SOURCE_SETTINGS))
@@ -355,12 +385,16 @@ fun MainScreen(tick: Int) {
                             @SuppressLint("BatteryLife")
                             val i = Intent(SystemSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
                                 .setData(Uri.parse("package:${ctx.packageName}"))
-                            runCatching { settingsLauncher.launch(i) }
+                            allow(Commands.ALLOW_BATTERY, { Perms.batteryUnrestricted(ctx) }) {
+                                runCatching { settingsLauncher.launch(i) }
+                            }
                         },
                         onNotifications = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                askedAt = SystemClock.elapsedRealtime()
-                                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                allow(Commands.ALLOW_NOTIFICATIONS, { Perms.notifications(ctx) }) {
+                                    askedAt = SystemClock.elapsedRealtime()
+                                    notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
                             }
                         },
                         onMaker = {
@@ -701,11 +735,19 @@ private fun SetupCard(
             },
             onClick = onSwitching,
         )
-        SetupRow(checks.fine, Icons.Rounded.LocationOn, "Allow location", "Android only shares Wi-Fi names with apps that have it. Pick \"While using the app\" first. The next page has \"Allow all the time\".", "Allow", onFine)
+        SetupRow(
+            checks.fine, Icons.Rounded.LocationOn, "Allow location",
+            "Android only shares Wi-Fi names with apps that have it. " +
+                if (checks.canSwitch) "Tap Allow and AutoSwitch turns on \"Allow all the time\" for you."
+                else "Pick \"While using the app\" first. The next page has \"Allow all the time\".",
+            "Allow", onFine,
+        )
         // One question at a time: the first one leads here.
         SetupRow(
             checks.background || !checks.fine, Icons.Rounded.LocationOn, "Allow location all the time",
-            "Reads the Wi-Fi name and watches your place while AutoSwitch is closed. Pick \"Allow all the time\" on the page that opens.",
+            "Reads the Wi-Fi name and watches your place while AutoSwitch is closed. " +
+                if (checks.canSwitch) "Tap Allow and AutoSwitch turns on \"Allow all the time\" for you."
+                else "Pick \"Allow all the time\" on the page that opens. Not there? Do the step above first, then tap Allow again.",
             "Allow", onBackground,
         )
         SetupRow(
