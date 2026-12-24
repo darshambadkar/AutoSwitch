@@ -72,6 +72,8 @@ the activity log stay on your phone. The optional place uses Google Play service
   is on, except during sleep time.
 - The place, if you set one, is only watched while you're home with Wi-Fi switched off.
 - During sleep time nothing runs at all, apart from one alarm at each end.
+- Android refuses to turn Battery Saver on while charging. If it's due then, AutoSwitch waits for you to
+  unplug and turns it on. It only waits while the phone is on charger power, so that costs no battery.
 
 ## Building
 

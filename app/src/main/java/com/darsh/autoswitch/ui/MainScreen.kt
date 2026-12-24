@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
@@ -112,6 +113,7 @@ import com.darsh.autoswitch.Geo
 import com.darsh.autoswitch.LogEntry
 import com.darsh.autoswitch.Mode
 import com.darsh.autoswitch.Perms
+import com.darsh.autoswitch.PhoneMaker
 import com.darsh.autoswitch.Presence
 import com.darsh.autoswitch.Settings
 import com.darsh.autoswitch.Shell
@@ -147,6 +149,7 @@ private data class Checks(
     val locationOn: Boolean,
     val battery: Boolean,
     val notifications: Boolean,
+    val makerDone: Boolean,
 ) {
     companion object {
         fun read(ctx: Context) = Checks(
@@ -157,11 +160,12 @@ private data class Checks(
             locationOn = Perms.locationOn(ctx),
             battery = Perms.batteryUnrestricted(ctx),
             notifications = Perms.notifications(ctx),
+            makerDone = PhoneMaker.current == null || Store.makerDone,
         )
     }
 
     val pending get() = listOf(
-        shizuku == ShizukuStatus.READY, fine, background, battery, notifications,
+        shizuku == ShizukuStatus.READY, fine, background || !fine, battery, notifications, makerDone,
     ).count { !it }
 }
 
@@ -219,10 +223,18 @@ fun MainScreen(tick: Int) {
             runCatching { settingsLauncher.launch(page) }
         }
     }
-    val fineLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        answered(it[Manifest.permission.ACCESS_FINE_LOCATION] == true)
-    }
     val bgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), ::answered)
+    fun requestBackground() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        askedAt = SystemClock.elapsedRealtime()
+        bgLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+    }
+    val fineLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val granted = it[Manifest.permission.ACCESS_FINE_LOCATION] == true
+        answered(granted)
+        // Android leaves "Allow all the time" out of its first question, so go on to the second.
+        if (granted && !Perms.backgroundLocation(ctx)) requestBackground()
+    }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), ::answered)
 
     val requestFine = {
@@ -275,11 +287,7 @@ fun MainScreen(tick: Int) {
                         },
                         onFine = requestFine,
                         onBackground = {
-                            if (!checks.fine) requestFine()
-                            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                askedAt = SystemClock.elapsedRealtime()
-                                bgLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-                            }
+                            if (!checks.fine) requestFine() else requestBackground()
                         },
                         onLocationOn = {
                             settingsLauncher.launch(Intent(SystemSettings.ACTION_LOCATION_SOURCE_SETTINGS))
@@ -295,6 +303,13 @@ fun MainScreen(tick: Int) {
                                 askedAt = SystemClock.elapsedRealtime()
                                 notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                             }
+                        },
+                        onMaker = {
+                            if (PhoneMaker.current?.open(ctx) != true) toast("Couldn't open that page. The steps are on the card.")
+                        },
+                        onMakerDone = {
+                            Store.makerDone = true
+                            localTick++
                         },
                     )
                 }
@@ -358,7 +373,7 @@ fun MainScreen(tick: Int) {
                     onChange = { t, m -> change { it.copy(leaveActions = it.leaveActions + (t to m)) } },
                     onRun = {
                         scope.launch {
-                            val r = Actions.run(settings.leaveActions)
+                            val r = Actions.run(ctx, settings.leaveActions)
                             Store.log("Test: leave switches", Actions.summarize(r), r.all { it.ok })
                             toast(Actions.summarize(r))
                         }
@@ -377,7 +392,7 @@ fun MainScreen(tick: Int) {
                     onChange = { t, m -> change { it.copy(returnActions = it.returnActions + (t to m)) } },
                     onRun = {
                         scope.launch {
-                            val r = Actions.run(settings.returnActions)
+                            val r = Actions.run(ctx, settings.returnActions)
                             Store.log("Test: back-home switches", Actions.summarize(r), r.all { it.ok })
                             toast(Actions.summarize(r))
                         }
@@ -405,7 +420,7 @@ fun MainScreen(tick: Int) {
                         onChange = { t, m -> change { it.copy(sleepActions = it.sleepActions + (t to m)) } },
                         onRun = {
                             scope.launch {
-                                val r = Actions.run(settings.sleepActions)
+                                val r = Actions.run(ctx, settings.sleepActions)
                                 Store.log("Test: bedtime switches", Actions.summarize(r), r.all { it.ok })
                                 toast(Actions.summarize(r))
                             }
@@ -423,7 +438,7 @@ fun MainScreen(tick: Int) {
                         onChange = { t, m -> change { it.copy(wakeActions = it.wakeActions + (t to m)) } },
                         onRun = {
                             scope.launch {
-                                val r = Actions.run(settings.effectiveWakeActions)
+                                val r = Actions.run(ctx, settings.effectiveWakeActions)
                                 Store.log("Test: wake-up switches", Actions.summarize(r), r.all { it.ok })
                                 toast(Actions.summarize(r))
                             }
@@ -563,7 +578,10 @@ private fun SetupCard(
     onLocationOn: () -> Unit,
     onBattery: () -> Unit,
     onNotifications: () -> Unit,
+    onMaker: () -> Unit,
+    onMakerDone: () -> Unit,
 ) {
+    val maker = PhoneMaker.current
     SectionCard {
         SectionHeader("Finish setting up", "${checks.pending} left. AutoSwitch needs these to work in the background.")
         SetupRow(
@@ -582,10 +600,11 @@ private fun SetupCard(
             },
             onClick = onShizuku,
         )
-        SetupRow(checks.fine, Icons.Rounded.LocationOn, "Allow location", "Android only shares Wi-Fi names with apps that have it.", "Allow", onFine)
+        SetupRow(checks.fine, Icons.Rounded.LocationOn, "Allow location", "Android only shares Wi-Fi names with apps that have it. Pick \"While using the app\" first. The next page has \"Allow all the time\".", "Allow", onFine)
+        // One question at a time: the first one leads here.
         SetupRow(
-            checks.background, Icons.Rounded.LocationOn, "Allow location all the time",
-            "Needed to watch your place while Wi-Fi is off. Pick \"Allow all the time\".",
+            checks.background || !checks.fine, Icons.Rounded.LocationOn, "Allow location all the time",
+            "Reads the Wi-Fi name and watches your place while AutoSwitch is closed. Pick \"Allow all the time\" on the page that opens.",
             "Allow", onBackground,
         )
         SetupRow(
@@ -593,19 +612,30 @@ private fun SetupCard(
             "Lets Android restart the Wi-Fi watcher in the background. It costs nothing because AutoSwitch sleeps until Wi-Fi changes.",
             "Allow", onBattery,
         )
+        maker?.let {
+            SetupRow(checks.makerDone, Icons.Rounded.Bolt, "Let ${it.name} keep it running", it.steps, "Open", onMaker, onMakerDone)
+        }
         SetupRow(checks.notifications, Icons.Rounded.Notifications, "Allow notifications (optional)", "To tell you when it switches something.", "Allow", onNotifications)
     }
 }
 
 @Composable
-private fun SetupRow(done: Boolean, icon: ImageVector, title: String, body: String, button: String, onClick: () -> Unit) {
+private fun SetupRow(
+    done: Boolean, icon: ImageVector, title: String, body: String, button: String, onClick: () -> Unit,
+    onDone: (() -> Unit)? = null,
+) {
     if (done) return
     ListItem(
         colors = clearListItem,
         leadingContent = { Icon(icon, null, tint = MaterialTheme.colorScheme.primary) },
         headlineContent = { Text(title) },
         supportingContent = { Text(body) },
-        trailingContent = { FilledTonalButton(onClick = onClick) { Text(button) } },
+        trailingContent = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                FilledTonalButton(onClick = onClick) { Text(button) }
+                onDone?.let { TextButton(onClick = it) { Text("Done") } }
+            }
+        },
     )
 }
 

@@ -1,0 +1,5 @@
+• Battery Saver set for bedtime now works while charging: it turns on when you unplug.
+• Checks that every switch really happened, and tells you if the phone ignored it.
+• If Shizuku stops halfway through, the rest is done once it's back.
+• Clearer location setup, straight to "Allow all the time".
+• Extra steps for Vivo, OnePlus, OPPO, realme and Xiaomi phones, which stop apps in the background.

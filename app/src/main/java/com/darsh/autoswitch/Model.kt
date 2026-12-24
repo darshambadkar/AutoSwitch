@@ -74,7 +74,7 @@ data class StateInfo(
 )
 
 /** Switching that couldn't be done because Shizuku wasn't running. */
-enum class Missed { BEDTIME, WAKE, HOME, AWAY }
+enum class Missed { BEDTIME, WAKE, HOME, AWAY, UNPLUG }
 
 data class LogEntry(val time: Long, val title: String, val detail: String, val ok: Boolean)
 
@@ -227,6 +227,19 @@ object Store {
     }
 
     private const val MISSED_TTL_MS = 12 * 60 * 60 * 1_000L
+
+    // ---------- Battery Saver waiting for the charger to be unplugged ----------
+
+    var saverWaiting: Boolean
+        get() = prefs.getBoolean("saver_waiting", false)
+        set(on) {
+            if (on != saverWaiting) prefs.edit().putBoolean("saver_waiting", on).commit()
+        }
+
+    /** You went through your phone maker's own background settings (Android can't tell us if you did). */
+    var makerDone: Boolean
+        get() = prefs.getBoolean("maker_done", false)
+        set(on) = prefs.edit().putBoolean("maker_done", on).apply()
 
     // ---------- activity log ----------
 

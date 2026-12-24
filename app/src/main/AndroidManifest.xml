@@ -61,6 +61,17 @@
                 android:value="Notices when the device disconnects from the user's chosen Wi-Fi networks so it can switch mobile data and Bluetooth." />
         </service>
 
+        <!-- Only runs while the phone is charging and Battery Saver should come on: Android refuses that
+             until the charger is unplugged. Then it switches it on and stops. -->
+        <service
+            android:name=".UnplugService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Waits for the charger to be unplugged so it can turn on Battery Saver as the user chose, which Android refuses while charging." />
+        </service>
+
         <!-- Google Play services wakes this when you leave the chosen place (only watched while Wi-Fi is off). -->
         <receiver
             android:name=".GeofenceReceiver"

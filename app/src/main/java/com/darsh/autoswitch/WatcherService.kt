@@ -297,7 +297,7 @@ class WatcherService : Service() {
                 return@launch
             }
             if (!Perms.locationOn(ctx)) {
-                val r = Actions.run(mapOf(Toggle.LOCATION to Mode.ON))
+                val r = Actions.run(ctx, mapOf(Toggle.LOCATION to Mode.ON))
                 if (r.any { !it.ok }) {
                     placeFailed = true
                     Store.log("Can't watch your place", "Location is off. ${Actions.summarize(r)}.", ok = false)
