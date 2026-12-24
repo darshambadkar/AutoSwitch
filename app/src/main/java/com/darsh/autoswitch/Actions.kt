@@ -1,6 +1,7 @@
 package com.darsh.autoswitch
 
-data class ActionResult(val toggle: Toggle, val mode: Mode, val ok: Boolean, val message: String)
+/** [notReady]: nothing was tried, as Shizuku couldn't be used. */
+data class ActionResult(val toggle: Toggle, val mode: Mode, val ok: Boolean, val message: String, val notReady: Boolean = false)
 
 object Actions {
 
@@ -38,10 +39,10 @@ object Actions {
 
         when (Shell.awaitReady()) {
             ShizukuStatus.NOT_RUNNING -> return todo.map {
-                ActionResult(it.key, it.value, false, "Shizuku isn't running")
+                ActionResult(it.key, it.value, false, "Shizuku isn't running", notReady = true)
             }
             ShizukuStatus.NO_PERMISSION -> return todo.map {
-                ActionResult(it.key, it.value, false, "AutoSwitch has no Shizuku permission")
+                ActionResult(it.key, it.value, false, "AutoSwitch has no Shizuku permission", notReady = true)
             }
             ShizukuStatus.READY -> Unit
         }

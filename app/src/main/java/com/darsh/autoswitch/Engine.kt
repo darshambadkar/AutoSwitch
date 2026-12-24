@@ -21,6 +21,7 @@ object Engine {
             Store.setPresence(Presence.HOME, ssid)
             if (prev != Presence.HOME) {
                 val results = Actions.run(s.returnActions)
+                remember(Missed.HOME, results)
                 report(ctx, s, "Back on $ssid", results, Notifications.ID_RETURN)
                 Notifications.cancel(ctx, Notifications.ID_LEAVE)
             }
@@ -40,9 +41,41 @@ object Engine {
             Geo.remove(ctx)
             Store.setWifiOffAtHome(false)
             val results = Actions.run(s.leaveActions)
+            remember(Missed.AWAY, results)
             report(ctx, s, reason, results, Notifications.ID_LEAVE)
             Notifications.cancel(ctx, Notifications.ID_RETURN)
             WatcherService.instance?.poke()
+        }
+    }
+
+    /** Notes switching that couldn't happen, for [catchUp]. Newer switching replaces what was noted before. */
+    fun remember(what: Missed, results: List<ActionResult>) {
+        // Coming or going right after sleep time doesn't undo the wake-up switches still to do.
+        val keep = if (what == Missed.HOME || what == Missed.AWAY) Store.missed intersect setOf(Missed.WAKE) else emptySet()
+        Store.setMissed(if (results.any(ActionResult::notReady)) keep + what else keep)
+    }
+
+    /** Shizuku is back: does the switching that was missed, unless you've come or gone since. */
+    suspend fun catchUp(ctx: Context) {
+        mutex.withLock {
+            val missed = Store.missed
+            if (missed.isEmpty() || Shell.awaitReady() != ShizukuStatus.READY) return
+            Store.setMissed(emptySet())
+            val s = Store.settings.value
+            if (!s.enabled) return
+            val presence = Store.state.value.presence
+            var actions = emptyMap<Toggle, Mode>()
+            if (Store.sleepActive.value) {
+                if (Missed.BEDTIME in missed) actions = s.sleepActions
+            } else {
+                if (Missed.WAKE in missed) actions = s.effectiveWakeActions
+                if (Missed.HOME in missed && presence == Presence.HOME) actions = actions + s.returnActions.filterValues { it != Mode.SKIP }
+                if (Missed.AWAY in missed && presence == Presence.AWAY) actions = actions + s.leaveActions.filterValues { it != Mode.SKIP }
+            }
+            val results = Actions.run(actions)
+            if (results.isEmpty()) return
+            Notifications.cancel(ctx, Notifications.ID_PROBLEM)
+            report(ctx, s, "Shizuku is back: caught up", results, Notifications.ID_RETURN)
         }
     }
 
@@ -50,7 +83,12 @@ object Engine {
         val ok = results.all { it.ok }
         val text = Actions.summarize(results)
         Store.log(title, text, ok)
-        if (!ok) {
+        if (results.any(ActionResult::notReady)) {
+            Notifications.post(
+                ctx, Notifications.ID_PROBLEM, "Shizuku isn't ready",
+                "AutoSwitch couldn't switch anything. Start Shizuku and it catches up by itself.",
+            )
+        } else if (!ok) {
             Notifications.post(ctx, Notifications.ID_PROBLEM, "AutoSwitch couldn't switch everything", text)
         } else if (s.notifyOnRun && results.isNotEmpty()) {
             Notifications.post(ctx, id, title, text)
@@ -65,6 +103,7 @@ object Engine {
         // Start or end sleep time if the clock says so, and set the alarm for the next change.
         val woke = Sleep.sync(ctx)
         val s = Store.settings.value
+        if (!s.enabled) Store.setMissed(emptySet())
         if (!s.enabled || Store.sleepActive.value) {
             // Off or asleep: nothing is registered, so nothing can wake AutoSwitch except its one alarm.
             Geo.remove(ctx)

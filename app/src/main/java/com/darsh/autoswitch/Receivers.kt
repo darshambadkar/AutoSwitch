@@ -12,12 +12,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import rikka.shizuku.Shizuku
 
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
         Store.init(this)
         Notifications.createChannels(this)
+        // Shizuku tells us when it starts, so there's no need to keep checking for it.
+        // Sticky: it may already have done so before this ran.
+        Shizuku.addBinderReceivedListenerSticky { shizukuReady() }
+    }
+
+    /** Shizuku started, or now allows AutoSwitch: read hidden Wi-Fi names and do any missed switching. */
+    fun shizukuReady() {
+        WatcherService.instance?.shizukuReady()
+        receiverScope.launch { runCatching { Engine.catchUp(this@App) } }
     }
 }
 

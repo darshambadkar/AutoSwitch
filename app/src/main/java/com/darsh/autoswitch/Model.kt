@@ -73,6 +73,9 @@ data class StateInfo(
     val detail: String = "",
 )
 
+/** Switching that couldn't be done because Shizuku wasn't running. */
+enum class Missed { BEDTIME, WAKE, HOME, AWAY }
+
 data class LogEntry(val time: Long, val title: String, val detail: String, val ok: Boolean)
 
 /** Settings, presence state and the activity log, kept in SharedPreferences
@@ -202,6 +205,28 @@ object Store {
         prefs.edit().putBoolean("sleep_active", on).commit()
         _sleepActive.value = on
     }
+
+    // ---------- missed switching ----------
+
+    /** What to do once Shizuku is back. Forgotten after 12 hours, so it never surprises you days later. */
+    val missed: Set<Missed>
+        @Synchronized get() {
+            val age = System.currentTimeMillis() - prefs.getLong("missed_at", 0L)
+            if (age !in 0..MISSED_TTL_MS) return emptySet()
+            val names = prefs.getStringSet("missed", null).orEmpty()
+            return Missed.entries.filterTo(mutableSetOf()) { it.name in names }
+        }
+
+    @Synchronized
+    fun setMissed(m: Set<Missed>) {
+        if (m.isEmpty() && !prefs.contains("missed")) return
+        prefs.edit().apply {
+            if (m.isEmpty()) remove("missed").remove("missed_at")
+            else putStringSet("missed", m.mapTo(mutableSetOf()) { it.name }).putLong("missed_at", System.currentTimeMillis())
+        }.commit()
+    }
+
+    private const val MISSED_TTL_MS = 12 * 60 * 60 * 1_000L
 
     // ---------- activity log ----------
 
