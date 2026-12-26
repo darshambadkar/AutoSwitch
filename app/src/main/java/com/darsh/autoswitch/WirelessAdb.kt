@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.system.ErrnoException
 import android.system.Os
@@ -84,7 +85,7 @@ import java.util.concurrent.TimeUnit
  */
 object WirelessAdb {
     enum class Phase { IDLE, WAITING, PAIRING, STARTING, READY, FAILED }
-    data class Status(val phase: Phase = Phase.IDLE, val msg: String = "")
+    data class Status(val phase: Phase = Phase.IDLE, val msg: String = "", val pairing: Boolean = false)
 
     private val _status = MutableStateFlow(Status())
     val status = _status.asStateFlow()
@@ -782,7 +783,7 @@ object WirelessAdb {
     fun autoStart(ctx: Context, byUser: Boolean = false) {
         val app = ctx.applicationContext
         if (!Shell.helperChosen || !supported || !paired(app) || stoppedByYou(app) || Helper.watched || inFlight?.isActive == true) return
-        if (!byUser && System.currentTimeMillis() - lastAutoFail < 5 * 60_000) return
+        if (pairingAgain || !byUser && System.currentTimeMillis() - lastAutoFail < 5 * 60_000) return
         scope.launch {
             val v = Helper.ping(app)
             // Already up (AutoSwitch itself had restarted). Unless the local port still has to be opened.
@@ -855,19 +856,18 @@ object WirelessAdb {
         return { runCatching { app.contentResolver.unregisterContentObserver(o) } }
     }
 
-    /** Forgets the pairing. The phone may still list "AutoSwitch" under paired devices; you can remove it there. */
-    fun forget(ctx: Context) {
-        // The local port stays as you set it: it may still be open, and works again after pairing.
-        val p = prefs(ctx)
-        val local = p.getBoolean("local", false)
-        val port = localPort(ctx)
-        val ours = p.getBoolean("local_ours", false)
-        p.edit().clear().putBoolean("local", local).putInt("local_port", port).putBoolean("local_ours", ours).apply()
-        _standby.value = false
-        File(ctx.noBackupFilesDir, "adb").deleteRecursively()
-        m = null
-        _status.value = Status()
+    /**
+     * For the Pair again button, before [startSetup]. The pairing you have stays until the new one has worked:
+     * with a wrong code, or if you change your mind, the helper still starts after a restart.
+     */
+    fun pairAgain() {
+        pairingSince = SystemClock.elapsedRealtime()
     }
+
+    @Volatile private var pairingSince = 0L
+
+    /** While you're pairing again. Starting the helper then would cover the notification that asks for the code. */
+    private val pairingAgain get() = pairingSince != 0L && SystemClock.elapsedRealtime() - pairingSince < 10 * 60_000
 
     // ---------------------------------------------------------------- guided pairing
     // Settings closes its pairing dialog when it leaves the screen, so (like Shizuku) each step is a
@@ -880,7 +880,15 @@ object WirelessAdb {
         if (_status.value.phase != Phase.PAIRING && _status.value.phase != Phase.STARTING) _status.value = Status()
         if (observer == null) {
             observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
-                override fun onChange(selfChange: Boolean) = advance(app, open = false)
+                override fun onChange(selfChange: Boolean) {
+                    if (!paired(app) || pairingAgain) return advance(app, open = false)
+                    // You gave up on pairing again, and AutoSwitch goes on with the pairing it has.
+                    stopSetup(app)
+                    if (_status.value.pairing) {
+                        _status.value = Status()
+                        Notifications.cancel(app, Notifications.ID_HELPER)
+                    }
+                }
             }.also { o ->
                 listOf(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, ADB_WIFI).forEach {
                     app.contentResolver.registerContentObserver(Settings.Global.getUriFor(it), false, o)
@@ -947,7 +955,7 @@ object WirelessAdb {
                 true,
             )
         }
-        _status.value = Status(Phase.WAITING, title)
+        _status.value = Status(Phase.WAITING, title, pairing = true)
         post(ctx, title, text, open = activity(ctx, intent), askCode = askCode)
         if (open) runCatching { ctx.startActivity(intent) }
     }
@@ -957,6 +965,7 @@ object WirelessAdb {
     suspend fun pair(ctx: Context, code: String) = withContext(Dispatchers.IO) {
         _status.value = Status(Phase.PAIRING, "Pairing…")
         post(ctx, "Pairing…", "Keep the pairing code on screen for a moment.", quiet = true)
+        var worked = false
         try {
             val at = search(ctx, AdbMdns.SERVICE_TYPE_TLS_PAIRING, 10_000)
             if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
@@ -974,7 +983,12 @@ object WirelessAdb {
                     else "Pairing failed (${e.javaClass.simpleName}). Try again, or use Shizuku.",
                 )
             }
-            prefs(ctx).edit().putBoolean("paired", true).remove("port").remove("stopped").apply()
+            worked = true
+            pairingSince = 0L
+            prefs(ctx).edit().putBoolean("paired", true)
+                .apply { listOf("port", "stopped", "was_stopped", "told_boot", "told_grant", "told_usb").forEach(::remove) }
+                .apply { if (at != null) remove("knock") }
+                .apply()
             stopSetup(ctx)
             _status.value = Status(Phase.STARTING, "Paired. Starting the helper…")
             post(ctx, "Paired", "Starting the helper…", quiet = true)
@@ -989,13 +1003,13 @@ object WirelessAdb {
             post(ctx, "AutoSwitch is ready", "The built-in helper is running.", done = true, open = Notifications.openApp(ctx))
         } catch (e: Exception) {
             if (e !is SetupError && e !is NoWifiError) Store.log("Setup failed", describe(e), ok = false)
-            val msg = (e as? SetupError ?: e as? NoWifiError)?.message ?: "Pairing failed. Try again."
-            val pairedNow = paired(ctx)
-            _status.value = Status(Phase.FAILED, msg)
+            val why = (e as? SetupError ?: e as? NoWifiError)?.message ?: "Pairing failed. Try again."
+            val msg = if (!worked && paired(ctx)) "$why The pairing you had is kept." else why
+            _status.value = Status(Phase.FAILED, msg, pairing = !worked)
             post(
-                ctx, if (pairedNow) "Couldn't start the helper" else "Pairing didn't work", msg,
-                open = if (pairedNow) Notifications.openApp(ctx) else activity(ctx, wirelessDebugging(ctx)),
-                askCode = !pairedNow,
+                ctx, if (worked) "Couldn't start the helper" else "Pairing didn't work", msg,
+                open = if (worked) Notifications.openApp(ctx) else activity(ctx, wirelessDebugging(ctx)),
+                askCode = !worked,
             )
         }
     }

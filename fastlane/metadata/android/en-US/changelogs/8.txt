@@ -1,1 +1,2 @@
 Fixes the Test buttons: with Battery Saver in the list, Android redraws the screen and the rest of the test was skipped.
+"Pair again" keeps the pairing you have until the new one has worked, so a wrong code no longer stops the helper after a restart.

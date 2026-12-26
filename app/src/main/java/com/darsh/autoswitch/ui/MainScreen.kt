@@ -553,8 +553,7 @@ fun MainScreen(tick: Int) {
                     onSetUp = setUpHelper,
                     onStart = { HelperSetupService.start(ctx) },
                     onPairAgain = {
-                        WirelessAdb.forget(ctx)
-                        localTick++
+                        WirelessAdb.pairAgain()
                         setUpHelper()
                     },
                     onPair = { code -> HelperSetupService.pair(ctx, code) },
@@ -1460,7 +1459,7 @@ private fun SwitchingCard(
             }
             // Pairing step: the code can also be typed here, with Settings and AutoSwitch side by side
             // (Settings closes the code when you leave it, so the notification is the usual way).
-            if (!paired && !busy && adb.phase != WirelessAdb.Phase.IDLE && wirelessOn) {
+            if ((!paired || adb.pairing) && !busy && adb.phase != WirelessAdb.Phase.IDLE && wirelessOn) {
                 var code by remember { mutableStateOf("") }
                 Column(Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, bottom = 8.dp)) {
                     Text(
