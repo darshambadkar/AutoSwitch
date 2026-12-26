@@ -130,6 +130,10 @@ import com.darsh.autoswitch.Toggle
 import com.darsh.autoswitch.WifiHelper
 import com.darsh.autoswitch.WatcherService
 import com.darsh.autoswitch.WirelessAdb
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
@@ -192,6 +196,13 @@ private fun Toggle.icon(): ImageVector = when (this) {
     Toggle.LOCATION -> Icons.Rounded.LocationOn
 }
 
+/** For switching started on the screen. It has to go on when Android redraws the screen halfway,
+ *  which Battery Saver causes by switching the dark theme too. */
+private val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+/** Messages for the bar at the bottom. They wait here while the screen is redrawn. */
+private val messages = Channel<String>(Channel.BUFFERED)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(tick: Int) {
@@ -223,7 +234,7 @@ fun MainScreen(tick: Int) {
     LaunchedEffect(adb.phase) { if (adb.phase == WirelessAdb.Phase.READY) localTick++ }
 
     fun rearm() {
-        scope.launch { Engine.arm(ctx.applicationContext, fromUi = true) }
+        work.launch { Engine.arm(ctx.applicationContext, fromUi = true) }
     }
 
     fun change(rearm: Boolean = false, f: (Settings) -> Settings) {
@@ -231,8 +242,19 @@ fun MainScreen(tick: Int) {
         if (rearm) rearm()
     }
 
+    LaunchedEffect(Unit) { for (m in messages) snackbar.showSnackbar(m) }
+
     fun toast(msg: String) {
-        scope.launch { snackbar.showSnackbar(msg) }
+        messages.trySend(msg)
+    }
+
+    /** The Test buttons. */
+    fun test(title: String, actions: Map<Toggle, Mode>) {
+        work.launch {
+            val r = Actions.run(ctx.applicationContext, actions)
+            Store.log(title, Actions.summarize(r), r.all { it.ok })
+            toast(Actions.summarize(r))
+        }
     }
 
     val refreshAndArm: (Any?) -> Unit = {
@@ -464,13 +486,7 @@ fun MainScreen(tick: Int) {
                     warning = if (settings.leaveActions[Toggle.WIFI] == Mode.OFF)
                         "With Wi-Fi off, AutoSwitch can't see you get back home until you turn Wi-Fi on again." else null,
                     onChange = { t, m -> change { it.copy(leaveActions = it.leaveActions + (t to m)) } },
-                    onRun = {
-                        scope.launch {
-                            val r = Actions.run(ctx, settings.leaveActions)
-                            Store.log("Test: leave switches", Actions.summarize(r), r.all { it.ok })
-                            toast(Actions.summarize(r))
-                        }
-                    },
+                    onRun = { test("Test: leave switches", settings.leaveActions) },
                 )
             }
 
@@ -483,13 +499,7 @@ fun MainScreen(tick: Int) {
                     warning = if (settings.returnActions[Toggle.WIFI] == Mode.OFF)
                         "Turning Wi-Fi off when you get home would count as leaving straight away." else null,
                     onChange = { t, m -> change { it.copy(returnActions = it.returnActions + (t to m)) } },
-                    onRun = {
-                        scope.launch {
-                            val r = Actions.run(ctx, settings.returnActions)
-                            Store.log("Test: back-home switches", Actions.summarize(r), r.all { it.ok })
-                            toast(Actions.summarize(r))
-                        }
-                    },
+                    onRun = { test("Test: back-home switches", settings.returnActions) },
                 )
             }
 
@@ -511,13 +521,7 @@ fun MainScreen(tick: Int) {
                         noOff = setOf(Toggle.LOCATION),
                         warning = null,
                         onChange = { t, m -> change { it.copy(sleepActions = it.sleepActions + (t to m)) } },
-                        onRun = {
-                            scope.launch {
-                                val r = Actions.run(ctx, settings.sleepActions)
-                                Store.log("Test: bedtime switches", Actions.summarize(r), r.all { it.ok })
-                                toast(Actions.summarize(r))
-                            }
-                        },
+                        onRun = { test("Test: bedtime switches", settings.sleepActions) },
                     )
                 }
                 item(key = "wake") {
@@ -529,13 +533,7 @@ fun MainScreen(tick: Int) {
                         lockedNote = "Wi-Fi always comes back on, because bedtime turns it off.",
                         warning = null,
                         onChange = { t, m -> change { it.copy(wakeActions = it.wakeActions + (t to m)) } },
-                        onRun = {
-                            scope.launch {
-                                val r = Actions.run(ctx, settings.effectiveWakeActions)
-                                Store.log("Test: wake-up switches", Actions.summarize(r), r.all { it.ok })
-                                toast(Actions.summarize(r))
-                            }
-                        },
+                        onRun = { test("Test: wake-up switches", settings.effectiveWakeActions) },
                     )
                 }
             }
@@ -562,8 +560,8 @@ fun MainScreen(tick: Int) {
                     onPair = { code -> HelperSetupService.pair(ctx, code) },
                     onLocalPort = { on -> WirelessAdb.setLocalPort(ctx, on) },
                     onStop = {
-                        scope.launch {
-                            WirelessAdb.stopHelper(ctx)
+                        work.launch {
+                            WirelessAdb.stopHelper(ctx.applicationContext)
                             toast("Helper stopped. Tap Start to run it again.")
                         }
                     },
