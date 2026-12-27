@@ -1,1 +1,1 @@
-Test builds of AutoSwitch, for the owner to try out. This branch can be deleted. Finished versions are under Releases.
+AutoSwitch 1.2.0 builds for direct download. Releases are on the Releases page; this branch can be deleted afterwards.
