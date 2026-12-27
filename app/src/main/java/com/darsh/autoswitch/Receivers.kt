@@ -89,7 +89,11 @@ class GeofenceReceiver : BroadcastReceiver() {
 class ConnectReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val ctx = context.applicationContext
-        work { LeaveDevice.start(ctx)?.join() }
+        work {
+            val attempt = LeaveDevice.start(ctx)
+            // After answering, the try goes on by itself: it has its own wake lock.
+            if (LeaveDevice.fastLine) withTimeoutOrNull(6_000) { attempt?.join() } else attempt?.join()
+        }
     }
 }
 

@@ -145,8 +145,16 @@ object LeaveDevice {
         else -> r.err.ifBlank { r.out }.ifBlank { "exit ${r.code}" }.lines().last().take(120)
     }
 
+    /**
+     * Up to Android 13 all apps' background alarms wait in one line, so another app that hangs can hold up
+     * the next try. The foreground line is a separate one, but it wants an answer within 10 seconds.
+     */
+    val fastLine get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+
     private fun alarm(ctx: Context) = PendingIntent.getBroadcast(
-        ctx, 5, Intent(ctx, ConnectReceiver::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        ctx, 5,
+        Intent(ctx, ConnectReceiver::class.java).apply { if (fastLine) addFlags(Intent.FLAG_RECEIVER_FOREGROUND) },
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
     private fun schedule(ctx: Context, minutes: Int) {
