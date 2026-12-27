@@ -783,7 +783,8 @@ object WirelessAdb {
     fun autoStart(ctx: Context, byUser: Boolean = false) {
         val app = ctx.applicationContext
         if (!Shell.helperChosen || !supported || !paired(app) || stoppedByYou(app) || Helper.watched || inFlight?.isActive == true) return
-        if (pairingAgain || !byUser && System.currentTimeMillis() - lastAutoFail < 5 * 60_000) return
+        if (pairingAgain) return afterPairing(app)
+        if (!byUser && System.currentTimeMillis() - lastAutoFail < 5 * 60_000) return
         scope.launch {
             val v = Helper.ping(app)
             // Already up (AutoSwitch itself had restarted). Unless the local port still has to be opened.
@@ -867,7 +868,21 @@ object WirelessAdb {
     @Volatile private var pairingSince = 0L
 
     /** While you're pairing again. Starting the helper then would cover the notification that asks for the code. */
-    private val pairingAgain get() = pairingSince != 0L && SystemClock.elapsedRealtime() - pairingSince < 10 * 60_000
+    private val pairingAgain get() = pairingSince != 0L && SystemClock.elapsedRealtime() - pairingSince < PAIRING_AGAIN_MS
+    private const val PAIRING_AGAIN_MS = 10 * 60_000L
+
+    @Volatile private var waitingSince = 0L
+
+    /** The helper had to wait because you're pairing again. If you change your mind, start it once that time is over. */
+    private fun afterPairing(ctx: Context) {
+        val since = pairingSince
+        if (waitingSince == since) return
+        waitingSince = since
+        scope.launch {
+            delay(since + PAIRING_AGAIN_MS - SystemClock.elapsedRealtime() + 1_000)
+            if (WatcherService.instance != null && homeOnWifi(ctx)) autoStart(ctx)
+        }
+    }
 
     // ---------------------------------------------------------------- guided pairing
     // Settings closes its pairing dialog when it leaves the screen, so (like Shizuku) each step is a
@@ -1053,6 +1068,7 @@ object WirelessAdb {
     /** Starts the helper from a button press, showing progress in the app. */
     fun startFromUi(ctx: Context) = scope.launch {
         val app = ctx.applicationContext
+        pairingSince = 0L // tapping Start means you've changed your mind about pairing again
         prefs(app).edit().remove("stopped").remove("told_grant").apply()
         _status.value = Status(Phase.STARTING, "Starting the helper…")
         val err = runCatching { start(app) }.exceptionOrNull()
