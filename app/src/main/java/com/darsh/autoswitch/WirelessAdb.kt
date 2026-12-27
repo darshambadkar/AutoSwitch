@@ -56,6 +56,7 @@ import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import java.io.File
 import java.io.IOException
 import java.math.BigInteger
+import java.net.ConnectException
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -223,6 +224,7 @@ object WirelessAdb {
 
     private suspend fun answers(port: Int, host: String = HOST): Boolean = withContext(Dispatchers.IO) {
         port > 0 && runCatching { Socket().use { it.connect(InetSocketAddress(host, port), 1_000) } }.isSuccess
+            .also { knockedAt = SystemClock.elapsedRealtime() }
     }
 
     /** Whether the helper can be started over the local port. Waits a moment in case adbd is just restarting. */
@@ -428,7 +430,10 @@ object WirelessAdb {
             java.io.DataInputStream(s.getInputStream()).readFully(reply)
             java.nio.ByteBuffer.wrap(reply).order(java.nio.ByteOrder.LITTLE_ENDIAN).int == AdbProtocol.A_STLS
         }
-    }.getOrDefault(false)
+    }.getOrDefault(false).also { knockedAt = SystemClock.elapsedRealtime() }
+
+    /** When AutoSwitch last opened a connection only to see who's there. */
+    @Volatile private var knockedAt = 0L
 
     /** Some phones only listen on their Wi-Fi address, so that's tried after 127.0.0.1. Null if neither answers. */
     private suspend fun check(type: String, f: Found): Found? {
@@ -458,13 +463,25 @@ object WirelessAdb {
         }
     }
 
-    private fun tryConnect(mg: Manager, port: Int, host: String = HOST): Boolean = try {
-        mg.connect(host, port) || mg.isConnected
-    } catch (e: AdbPairingRequiredException) {
-        throw e
-    } catch (e: Exception) {
-        connectError = describe(e)
-        false
+    /**
+     * Signs in. adbd tells connections apart by a number it uses again, so one that comes in while it's
+     * still clearing up after [answers] or [speaksAdb] gets dropped. Leave it a moment first, and if it
+     * happens anyway, try once more without knocking.
+     */
+    private suspend fun tryConnect(mg: Manager, port: Int, host: String = HOST): Boolean {
+        delay(knockedAt + 500 - SystemClock.elapsedRealtime())
+        for (last in listOf(false, true)) {
+            try {
+                return mg.connect(host, port) || mg.isConnected
+            } catch (e: AdbPairingRequiredException) {
+                throw e
+            } catch (e: Exception) {
+                connectError = describe(e)
+                if (last || e is ConnectException) return false // nothing listens there
+            }
+            delay(1_500)
+        }
+        return false
     }
 
     /** Why the last connection attempt failed, for the activity log. */
