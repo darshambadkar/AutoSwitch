@@ -20,7 +20,6 @@ import kotlin.system.exitProcess
  */
 // Runs as shell in a bare process, where the limits for apps (permissions, hidden calls) don't apply.
 @SuppressLint("MissingPermission", "PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi")
-@RequiresApi(Build.VERSION_CODES.TIRAMISU)
 object BtMain {
     const val CONNECTED = 0
     const val NOT_CONNECTED = 10
@@ -42,6 +41,7 @@ object BtMain {
     private const val STEADY_ALONE_MS = 6_000L
 
     @JvmStatic
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     fun main(args: Array<String>) {
         val code = try {
             @Suppress("DEPRECATION")
@@ -66,6 +66,7 @@ object BtMain {
         exitProcess(code)
     }
 
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private fun list(adapter: BluetoothAdapter): Int {
         if (!adapter.isEnabled) return BLUETOOTH_OFF
         for (d in adapter.bondedDevices.orEmpty()) {
