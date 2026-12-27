@@ -4,8 +4,10 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothProfile
+import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 import kotlin.system.exitProcess
 
 /**
@@ -18,6 +20,7 @@ import kotlin.system.exitProcess
  */
 // Runs as shell in a bare process, where the limits for apps (permissions, hidden calls) don't apply.
 @SuppressLint("MissingPermission", "PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi")
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
 object BtMain {
     const val CONNECTED = 0
     const val NOT_CONNECTED = 10
