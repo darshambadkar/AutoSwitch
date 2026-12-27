@@ -85,6 +85,14 @@ class GeofenceReceiver : BroadcastReceiver() {
     }
 }
 
+/** The device chosen for leaving didn't connect: time for the second or third try. */
+class ConnectReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val ctx = context.applicationContext
+        work { LeaveDevice.start(ctx)?.join() }
+    }
+}
+
 /** The one alarm AutoSwitch keeps: the start or end of sleep time. */
 class SleepReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {

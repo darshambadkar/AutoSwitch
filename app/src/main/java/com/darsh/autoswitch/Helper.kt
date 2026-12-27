@@ -80,7 +80,7 @@ object Helper {
 
     /** Runs one of the [Commands] through the helper. Null if the helper couldn't be reached. */
     suspend fun exec(ctx: Context, cmd: List<String>): ExecResult? = withContext(Dispatchers.IO) {
-        val r = call(ctx, Wire.Request("exec", cmd), 15_000)
+        val r = call(ctx, Wire.Request("exec", cmd), Commands.timeoutMs(cmd).toInt() + 5_000)
         if (r == null) {
             _running.value = false
             version = 0

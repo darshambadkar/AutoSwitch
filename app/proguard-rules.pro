@@ -5,6 +5,7 @@
 
 # Built-in helper: started with app_process by class name, from this APK.
 -keep class com.darsh.autoswitch.helper.HelperMain { public static void main(java.lang.String[]); }
+-keep class com.darsh.autoswitch.helper.BtMain { public static void main(java.lang.String[]); }
 
 # Wireless debugging client: libadb looks up Conscrypt by reflection.
 -keep class io.github.muntashirakon.** { *; }

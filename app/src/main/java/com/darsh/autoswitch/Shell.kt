@@ -114,7 +114,7 @@ object Shell {
     }
 
     /** Runs one of the [Commands]: through the helper if it's chosen and up, else through Shizuku. */
-    suspend fun exec(cmd: List<String>, timeoutMs: Long = 8_000): ExecResult {
+    suspend fun exec(cmd: List<String>): ExecResult {
         if (helperChosen && Helper.running.value) {
             Helper.exec(ctx, cmd)?.let { return it }
             // Your phone ended the helper just now (an unlock can do that on some): start it and try once more.
@@ -123,7 +123,7 @@ object Shell {
             }
             if (shizukuStatus() == ShizukuStatus.READY) shizukuStandsIn()
         }
-        return shizukuExec(cmd, timeoutMs)
+        return shizukuExec(cmd, Commands.timeoutMs(cmd))
     }
 
     // Shizuku 13 keeps newProcess private (it nudges apps towards UserService).

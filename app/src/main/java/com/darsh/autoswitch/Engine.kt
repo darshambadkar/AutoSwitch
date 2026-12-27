@@ -22,6 +22,7 @@ object Engine {
         mutex.withLock {
             val s = Store.settings.value
             if (!s.enabled || Store.sleepActive.value) return
+            LeaveDevice.cancel(ctx)
             val prev = Store.state.value.presence
             Store.setPresence(Presence.HOME, ssid)
             if (prev != Presence.HOME) {
@@ -34,8 +35,8 @@ object Engine {
         }
     }
 
-    /** You left your Wi-Fi or your place. */
-    suspend fun onLeave(ctx: Context, reason: String) {
+    /** You left your Wi-Fi or your place. [justNow] is false if you were already away when sleep time ended. */
+    suspend fun onLeave(ctx: Context, reason: String, justNow: Boolean = true) {
         mutex.withLock {
             val s = Store.settings.value
             if (!s.enabled || Store.sleepActive.value) return
@@ -45,9 +46,12 @@ object Engine {
             // Dropping the geofence means Play services does no location work for us while away.
             Geo.remove(ctx)
             Store.setWifiOffAtHome(false)
-            val results = Actions.run(ctx, s.leaveActions)
+            val results = Actions.run(ctx, s.effectiveLeaveActions)
             remember(Missed.AWAY, results)
             report(ctx, s, reason, results, Notifications.ID_LEAVE)
+            // If nothing was there to do the switching, catchUp connects the device too.
+            Store.connectTry = if (justNow && s.leaveDevice != null) 1 else 0
+            if (results.none(ActionResult::notReady)) LeaveDevice.start(ctx)
             Notifications.cancel(ctx, Notifications.ID_RETURN)
             WatcherService.instance?.poke()
         }
@@ -80,13 +84,14 @@ object Engine {
             } else {
                 if (Missed.WAKE in missed) actions = actions + s.effectiveWakeActions.filterValues { it != Mode.SKIP }
                 if (Missed.HOME in missed && presence == Presence.HOME) actions = actions + s.returnActions.filterValues { it != Mode.SKIP }
-                if (Missed.AWAY in missed && presence == Presence.AWAY) actions = actions + s.leaveActions.filterValues { it != Mode.SKIP }
+                if (Missed.AWAY in missed && presence == Presence.AWAY) actions = actions + s.effectiveLeaveActions.filterValues { it != Mode.SKIP }
             }
             val results = Actions.run(ctx, actions)
             if (results.isEmpty()) return
             if (results.any(ActionResult::notReady)) Store.setMissed(missed) // it stopped again: next time
             Notifications.cancel(ctx, Notifications.ID_PROBLEM)
             report(ctx, s, "Caught up on missed switching", results, Notifications.ID_RETURN)
+            if (Missed.AWAY in missed && results.none(ActionResult::notReady)) LeaveDevice.start(ctx)
         }
     }
 
@@ -155,6 +160,7 @@ object Engine {
             // Off or asleep: nothing is registered, so nothing can wake AutoSwitch except its one alarm.
             Geo.remove(ctx)
             Store.setWifiOffAtHome(false)
+            LeaveDevice.cancel(ctx)
             stopWatcher(ctx)
             return
         }
@@ -201,7 +207,7 @@ object Engine {
         val trusted = snap.known.firstOrNull { s.isTrusted(it) }
         when {
             trusted != null -> onReturn(ctx, trusted)
-            !snap.hasUnknown -> onLeave(ctx, "Away from your Wi-Fi after sleep time")
+            !snap.hasUnknown -> onLeave(ctx, "Away from your Wi-Fi after sleep time", justNow = false)
             // Connected, but the name is hidden: wait for the next Wi-Fi event to decide.
         }
     }

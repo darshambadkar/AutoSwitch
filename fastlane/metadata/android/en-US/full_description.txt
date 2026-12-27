@@ -4,6 +4,7 @@ AutoSwitch turns mobile data, Bluetooth, Wi-Fi, Battery Saver and Location on or
 <ul>
 <li><b>When you leave:</b> you lose all of your Wi-Fi networks for longer than a delay you choose. By default it turns mobile data on.</li>
 <li><b>When you're back:</b> you connect to one of your networks again. By default it turns mobile data and Bluetooth off.</li>
+<li><b>Connect a Bluetooth device when you leave (optional, Android 13+):</b> your car or earbuds, for example. It tries up to 3 times, then stops until you leave again.</li>
 <li><b>Wi-Fi switched off at home</b> doesn't count as leaving. If you set a place, leaving that place counts instead.</li>
 <li><b>Sleep time (optional):</b> every night it switches what you choose, then stops completely until the morning.</li>
 </ul>

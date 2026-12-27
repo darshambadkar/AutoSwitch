@@ -108,6 +108,11 @@
             </intent-filter>
         </receiver>
 
+        <!-- After you leave, if your Bluetooth device didn't connect: fires for the second and the third try. -->
+        <receiver
+            android:name=".ConnectReceiver"
+            android:exported="false" />
+
         <!-- Takes the Wireless debugging pairing code typed into the setup notification. -->
         <receiver
             android:name=".AdbPairReceiver"

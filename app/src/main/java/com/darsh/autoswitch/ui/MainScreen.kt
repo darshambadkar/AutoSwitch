@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.BluetoothConnected
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -69,6 +70,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.ListItem
@@ -76,6 +78,7 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -110,15 +113,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.darsh.autoswitch.Actions
+import com.darsh.autoswitch.BtDevice
 import com.darsh.autoswitch.Commands
 import com.darsh.autoswitch.Engine
 import com.darsh.autoswitch.Geo
 import com.darsh.autoswitch.Helper
 import com.darsh.autoswitch.HelperSetupService
+import com.darsh.autoswitch.LeaveDevice
 import com.darsh.autoswitch.LogEntry
 import com.darsh.autoswitch.Mode
 import com.darsh.autoswitch.Perms
 import com.darsh.autoswitch.PhoneMaker
+import com.darsh.autoswitch.Platform
 import com.darsh.autoswitch.Presence
 import com.darsh.autoswitch.Settings
 import com.darsh.autoswitch.Shell
@@ -249,11 +255,17 @@ fun MainScreen(tick: Int) {
     }
 
     /** The Test buttons. */
-    fun test(title: String, actions: Map<Toggle, Mode>) {
+    fun test(title: String, actions: Map<Toggle, Mode>, connect: BtDevice? = null) {
         work.launch {
             val r = Actions.run(ctx.applicationContext, actions)
             Store.log(title, Actions.summarize(r), r.all { it.ok })
             toast(Actions.summarize(r))
+            // The Test button for leaving connects your device too, once.
+            if (connect == null) return@launch
+            val problem = LeaveDevice.connect(connect)
+            val text = if (problem == null) "Connected to ${connect.name}" else "${connect.name} didn't connect: $problem"
+            Store.log("Test: connect a device", "$text.", problem == null)
+            toast(text)
         }
     }
 
@@ -486,7 +498,24 @@ fun MainScreen(tick: Int) {
                     warning = if (settings.leaveActions[Toggle.WIFI] == Mode.OFF)
                         "With Wi-Fi off, AutoSwitch can't see you get back home until you turn Wi-Fi on again." else null,
                     onChange = { t, m -> change { it.copy(leaveActions = it.leaveActions + (t to m)) } },
-                    onRun = { test("Test: leave switches", settings.leaveActions) },
+                    onRun = { test("Test: leave switches", settings.effectiveLeaveActions, settings.leaveDevice) },
+                    locked = if (settings.leaveDevice != null) mapOf(Toggle.BLUETOOTH to Mode.ON) else emptyMap(),
+                    lockedNote = "Bluetooth always comes on, so your device can connect.",
+                    extra = {
+                        if (LeaveDevice.supported) {
+                            DeviceRow(
+                                device = settings.leaveDevice,
+                                onChoose = { d ->
+                                    LeaveDevice.cancel(ctx)
+                                    change { it.copy(leaveDevice = d) }
+                                },
+                                onTurnOn = {
+                                    val r = Actions.run(ctx.applicationContext, mapOf(Toggle.BLUETOOTH to Mode.ON))
+                                    if (r.any { !it.ok }) toast(Actions.summarize(r))
+                                },
+                            )
+                        }
+                    },
                 )
             }
 
@@ -1182,6 +1211,7 @@ private fun ActionsCard(
     noOff: Set<Toggle> = emptySet(),
     locked: Map<Toggle, Mode> = emptyMap(),
     lockedNote: String? = null,
+    extra: @Composable () -> Unit = {},
 ) {
     SectionCard {
         SectionHeader(title, subtitle) {
@@ -1224,6 +1254,7 @@ private fun ActionsCard(
                 }
             }
         }
+        extra()
         if (locked.isNotEmpty() && lockedNote != null) {
             Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.Info, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
@@ -1250,6 +1281,99 @@ private fun ActionsCard(
             }
         }
     }
+}
+
+/** "When I leave" can also connect a paired Bluetooth device. */
+@Composable
+private fun DeviceRow(device: BtDevice?, onChoose: (BtDevice?) -> Unit, onTurnOn: suspend () -> Unit) {
+    var choosing by remember { mutableStateOf(false) }
+    ListItem(
+        modifier = Modifier.clickable { choosing = true },
+        colors = clearListItem,
+        leadingContent = { Icon(Icons.Rounded.BluetoothConnected, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+        headlineContent = { Text(if (device == null) "Connect a Bluetooth device" else "Connect ${device.name}") },
+        supportingContent = {
+            Text(
+                if (device == null) "Off. Tap to choose one of your paired devices."
+                else "Tries when you leave, 1 minute later and 2 minutes after that. Then it stops.",
+            )
+        },
+        trailingContent = if (device == null) null else ({
+            IconButton(onClick = { onChoose(null) }) { Icon(Icons.Rounded.Close, "Don't connect a device") }
+        }),
+    )
+    if (choosing) {
+        DeviceDialog(
+            chosen = device,
+            onDismiss = { choosing = false },
+            onChoose = {
+                choosing = false
+                onChoose(it)
+            },
+            onTurnOn = onTurnOn,
+        )
+    }
+}
+
+@Composable
+private fun DeviceDialog(chosen: BtDevice?, onDismiss: () -> Unit, onChoose: (BtDevice) -> Unit, onTurnOn: suspend () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(true) }
+    var on by remember { mutableStateOf(true) }
+    var found by remember { mutableStateOf<LeaveDevice.Found?>(null) }
+
+    suspend fun load() {
+        loading = true
+        on = Platform.isOn(ctx, Toggle.BLUETOOTH) != false
+        found = if (on) LeaveDevice.paired() else null
+        loading = false
+    }
+    LaunchedEffect(Unit) { load() }
+
+    val devices = found?.devices.orEmpty()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Rounded.BluetoothConnected, null) },
+        title = { Text("Connect when I leave") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                when {
+                    loading -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).size(32.dp))
+                    !on -> Text("Bluetooth is off. Turn it on to see your paired devices.")
+                    found?.problem != null -> Text("Couldn't read your paired devices: ${found?.problem}.")
+                    devices.isEmpty() -> Text("No paired devices yet. Pair one in your phone's Bluetooth settings first.")
+                    else -> devices.forEach { d ->
+                        ListItem(
+                            modifier = Modifier.clickable { onChoose(d) },
+                            colors = clearListItem,
+                            leadingContent = { RadioButton(selected = d.address == chosen?.address, onClick = { onChoose(d) }) },
+                            headlineContent = { Text(d.name) },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (!loading) {
+                when {
+                    !on -> TextButton(onClick = {
+                        scope.launch {
+                            loading = true
+                            onTurnOn()
+                            load()
+                        }
+                    }) { Text("Turn on") }
+                    found?.problem != null -> TextButton(onClick = { scope.launch { load() } }) { Text("Try again") }
+                    devices.isEmpty() -> TextButton(onClick = {
+                        onDismiss()
+                        runCatching { ctx.startActivity(Intent(SystemSettings.ACTION_BLUETOOTH_SETTINGS)) }
+                    }) { Text("Open settings") }
+                }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 // ---------------------------------------------------------------- activity

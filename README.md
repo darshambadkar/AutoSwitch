@@ -25,6 +25,9 @@ Package `com.darsh.autoswitch`
   delay you choose (30 seconds by default). Default: mobile data **on**.
 - **When you're back:** you connect to one of your networks again. Default: mobile data **off**,
   Bluetooth **off**.
+- **Connect a Bluetooth device when you leave (optional, Android 13+):** pick one of your paired
+  devices, like your car or earbuds. AutoSwitch tries to connect it when you leave, 1 minute later
+  and 2 minutes after that, then stops until you leave again. Coming home ends it too.
 - **Wi-Fi switched off at home** doesn't count as leaving. If you set a place, leaving that place
   counts instead.
 - **Sleep time (optional):** every night (11 PM to 7 AM by default) it switches what you choose,

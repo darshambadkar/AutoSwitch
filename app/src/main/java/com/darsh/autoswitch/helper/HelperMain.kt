@@ -119,7 +119,7 @@ object HelperMain {
         val err = StringBuilder()
         val tOut = thread { runCatching { out.append(p.inputStream.bufferedReader().readText()) } }
         val tErr = thread { runCatching { err.append(p.errorStream.bufferedReader().readText()) } }
-        if (!p.waitFor(10, TimeUnit.SECONDS)) {
+        if (!p.waitFor(Commands.timeoutMs(cmd), TimeUnit.MILLISECONDS)) {
             p.destroyForcibly()
             Wire.Response(-1, out.toString(), "Timed out")
         } else {

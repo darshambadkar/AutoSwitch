@@ -248,6 +248,7 @@ object Notifications {
     const val ID_SLEEP = 13
     const val ID_HELPER = 14
     const val ID_UNPLUG = 15
+    const val ID_DEVICE = 16
 
     fun createChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)

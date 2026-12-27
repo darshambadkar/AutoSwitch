@@ -19,6 +19,9 @@ enum class Toggle(val label: String) {
 
 enum class Mode { ON, OFF, SKIP }
 
+/** A paired Bluetooth device. */
+data class BtDevice(val address: String, val name: String)
+
 /** Where the app thinks you are. */
 enum class Presence { UNKNOWN, HOME, AWAY }
 
@@ -36,6 +39,8 @@ data class Settings(
         Toggle.MOBILE_DATA to Mode.OFF,
         Toggle.BLUETOOTH to Mode.OFF,
     ),
+    /** Connected when you leave, and only then. */
+    val leaveDevice: BtDevice? = null,
     val notifyOnRun: Boolean = true,
     // Sleep time: a nightly window where AutoSwitch shuts down completely.
     val sleepEnabled: Boolean = false,
@@ -52,6 +57,10 @@ data class Settings(
 
     /** The watcher notices Wi-Fi connecting and disconnecting, so it runs whenever there are networks to watch. */
     val needsWatcher get() = enabled && ssids.isNotEmpty()
+
+    /** A device can only be connected with Bluetooth on, so leaving turns it on if one is chosen. */
+    val effectiveLeaveActions: Map<Toggle, Mode>
+        get() = if (leaveDevice != null) leaveActions + (Toggle.BLUETOOTH to Mode.ON) else leaveActions
 
     /** If bedtime turns Wi-Fi off, it always comes back on when sleep time ends. */
     val effectiveWakeActions: Map<Toggle, Mode>
@@ -169,6 +178,7 @@ object Store {
             radiusM = prefs.getInt("radius", d.radiusM),
             leaveActions = prefs.getString("leave_actions", null)?.let { decodeActions(it) } ?: d.leaveActions,
             returnActions = prefs.getString("return_actions", null)?.let { decodeActions(it) } ?: d.returnActions,
+            leaveDevice = prefs.getString("leave_device", null)?.let { BtDevice(it, prefs.getString("leave_device_name", null) ?: it) },
             notifyOnRun = prefs.getBoolean("notify", d.notifyOnRun),
             sleepEnabled = prefs.getBoolean("sleep_enabled", d.sleepEnabled),
             sleepStartMin = prefs.getInt("sleep_start", d.sleepStartMin),
@@ -190,6 +200,8 @@ object Store {
             .putInt("radius", s.radiusM)
             .putString("leave_actions", encodeActions(s.leaveActions))
             .putString("return_actions", encodeActions(s.returnActions))
+            .putString("leave_device", s.leaveDevice?.address)
+            .putString("leave_device_name", s.leaveDevice?.name)
             .putBoolean("notify", s.notifyOnRun)
             .putBoolean("sleep_enabled", s.sleepEnabled)
             .putInt("sleep_start", s.sleepStartMin)
@@ -263,6 +275,13 @@ object Store {
         get() = prefs.getBoolean("saver_waiting", false)
         set(on) {
             if (on != saverWaiting) prefs.edit().putBoolean("saver_waiting", on).commit()
+        }
+
+    /** Which try at connecting the device chosen for leaving comes next (1 to 3). 0: nothing to do. */
+    var connectTry: Int
+        get() = prefs.getInt("connect_try", 0)
+        set(n) {
+            if (n != connectTry) prefs.edit().putInt("connect_try", n).commit()
         }
 
     /** You went through your phone maker's own background settings (Android can't tell us if you did). */
