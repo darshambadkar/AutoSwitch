@@ -1,0 +1,1 @@
+Fixes the built-in helper: it starts by itself again if you tap "Pair again" and then change your mind, and starting it is more reliable because Android no longer drops the connection.
