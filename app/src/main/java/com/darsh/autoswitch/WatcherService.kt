@@ -42,6 +42,7 @@ class WatcherService : Service() {
     companion object {
         const val EXTRA_GRACE = "grace"
         const val DEFAULT_GRACE_MS = 3_000L
+        private const val WIFI_ON_GRACE_MS = 15_000L
 
         @Volatile
         var instance: WatcherService? = null
@@ -76,7 +77,15 @@ class WatcherService : Service() {
     private val evaluateRunnable = Runnable { evaluate() }
 
     private val wifiStateReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) = scheduleEvaluate()
+        override fun onReceive(context: Context, intent: Intent) {
+            val on = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, 0) == WifiManager.WIFI_STATE_ENABLED
+            // You switched Wi-Fi on at home: give it time to connect before that can count as leaving.
+            if (on && !isInitialStickyBroadcast && Store.state.value.presence == Presence.HOME) {
+                graceUntil = maxOf(graceUntil, SystemClock.elapsedRealtime() + WIFI_ON_GRACE_MS)
+                holdWakeLock(WIFI_ON_GRACE_MS + 5_000L)
+            }
+            scheduleEvaluate()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
