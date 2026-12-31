@@ -28,7 +28,10 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.location.Geofence
+import com.google.android.gms.location.GeofenceStatusCodes
 import com.google.android.gms.location.GeofencingRequest
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
@@ -196,11 +199,14 @@ object Geo {
             (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0),
     )
 
+    private const val NEEDS_PERMISSION = "Allow location \"All the time\" for AutoSwitch."
+
+    /** Starts watching your place. Returns null if that worked, or else what's wrong. */
     @SuppressLint("MissingPermission")
-    suspend fun add(ctx: Context, s: com.darsh.autoswitch.Settings): Boolean {
-        val lat = s.lat ?: return false
-        val lng = s.lng ?: return false
-        if (!Perms.fineLocation(ctx) || !Perms.backgroundLocation(ctx)) return false
+    suspend fun add(ctx: Context, s: com.darsh.autoswitch.Settings): String? {
+        val lat = s.lat ?: return "No place is set."
+        val lng = s.lng ?: return "No place is set."
+        if (!Perms.fineLocation(ctx) || !Perms.backgroundLocation(ctx)) return NEEDS_PERMISSION
         val fence = Geofence.Builder()
             .setRequestId(FENCE_ID)
             .setCircularRegion(lat, lng, s.radiusM.toFloat())
@@ -217,11 +223,18 @@ object Geo {
             .build()
         return runCatching {
             LocationServices.getGeofencingClient(ctx).addGeofences(req, intent(ctx)).await()
-            true
-        }.getOrElse {
-            Store.log("Couldn't set up the place", it.message ?: "", ok = false)
-            false
-        }
+            null
+        }.getOrElse { reason(it) }
+    }
+
+    /** What to do when Google Play services refuses. */
+    private fun reason(e: Throwable) = when ((e as? ApiException)?.statusCode) {
+        GeofenceStatusCodes.GEOFENCE_INSUFFICIENT_LOCATION_PERMISSION -> NEEDS_PERMISSION
+        GeofenceStatusCodes.GEOFENCE_NOT_AVAILABLE ->
+            "Turn on Location, and Google Location Accuracy in the phone's location settings."
+        CommonStatusCodes.API_NOT_CONNECTED ->
+            "This needs Google Play services, which this phone doesn't have or has turned off."
+        else -> "Google Play services said: ${e.message ?: e.javaClass.simpleName}"
     }
 
     suspend fun remove(ctx: Context) {

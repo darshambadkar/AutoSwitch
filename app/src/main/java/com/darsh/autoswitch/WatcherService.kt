@@ -71,8 +71,8 @@ class WatcherService : Service() {
     /** Whether the place is being watched (null = not known yet, apply on first look). */
     private var placeWatched: Boolean? = null
 
-    /** Location couldn't be turned on for the place, so try again once the helper or Shizuku is back. */
-    private var placeFailed = false
+    /** The place can't be watched, e.g. Location couldn't be turned on. Try again once the helper or Shizuku is back. */
+    @Volatile private var placeFailed = false
     private val evaluateRunnable = Runnable { evaluate() }
 
     private val wifiStateReceiver = object : BroadcastReceiver() {
@@ -267,8 +267,11 @@ class WatcherService : Service() {
                     val usePlace = s.locationEnabled && s.hasPlace
                     watchPlace(usePlace)
                     notice(
-                        if (usePlace) "Wi-Fi is off, so your place tells when you leave."
-                        else "Wi-Fi is off. Set a place to notice you leaving.",
+                        when {
+                            !usePlace -> "Wi-Fi is off. Set a place to notice you leaving."
+                            placeFailed -> "Wi-Fi is off and your place can't be watched. Open AutoSwitch to see why."
+                            else -> "Wi-Fi is off, so your place tells when you leave."
+                        },
                     )
                 } else {
                     watchPlace(false)
@@ -309,15 +312,17 @@ class WatcherService : Service() {
                 if (r.any { !it.ok }) {
                     placeFailed = true
                     Store.log("Can't watch your place", "Location is off. ${Actions.summarize(r)}.", ok = false)
+                    poke() // to say so in the notification
                     return@launch
                 }
                 Store.log("Wi-Fi is off: turned Location on", "So AutoSwitch can notice you leaving your place.")
             } else {
                 Store.log("Wi-Fi is off: watching your place", "Turning Wi-Fi off doesn't count as leaving.")
             }
-            if (!Geo.add(ctx, Store.settings.value)) {
-                Store.log("Couldn't watch your place", "Allow location \"All the time\" for AutoSwitch.", ok = false)
-            }
+            val problem = Geo.add(ctx, Store.settings.value) ?: return@launch
+            placeFailed = true
+            Store.log("Couldn't watch your place", problem, ok = false)
+            poke() // to say so in the notification
         }
     }
 
