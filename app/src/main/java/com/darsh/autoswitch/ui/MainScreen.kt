@@ -108,6 +108,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.darsh.autoswitch.Actions
 import com.darsh.autoswitch.Commands
@@ -271,15 +273,29 @@ fun MainScreen(tick: Int) {
 
     // After two refusals Android answers "no" by itself, without asking. Then only the app's settings page helps.
     var askedAt by remember { mutableLongStateOf(0L) }
-    fun answered(granted: Boolean) {
+    fun answered(granted: Boolean, unseen: Boolean = SystemClock.elapsedRealtime() - askedAt < 500) {
         localTick++
         rearm()
-        if (!granted && SystemClock.elapsedRealtime() - askedAt < 500) {
+        if (!granted && unseen) {
             val page = Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
             runCatching { settingsLauncher.launch(page) }
         }
     }
-    val bgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), ::answered)
+    // From Android 11, "Allow all the time" is on a page that covers this screen. If nothing covered it, nobody was asked.
+    var covered by remember { mutableStateOf(true) }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { covered = true }
+    var retriesLeft by remember { mutableIntStateOf(0) }
+    var askAgain by remember { mutableIntStateOf(0) }
+    val bgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val waited = SystemClock.elapsedRealtime() - askedAt
+        val unseen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) !covered && waited < 10_000 else waited < 500
+        if (!granted && unseen && retriesLeft > 0) {
+            retriesLeft--
+            askAgain++
+        } else {
+            answered(granted, unseen)
+        }
+    }
     var setupAfterNotifications by remember { mutableStateOf(false) }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         answered(granted)
@@ -292,13 +308,23 @@ fun MainScreen(tick: Int) {
     fun requestBackground() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         askedAt = SystemClock.elapsedRealtime()
+        covered = false
         bgLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+    }
+    LaunchedEffect(askAgain) {
+        if (askAgain == 0) return@LaunchedEffect
+        delay(2_000)
+        if (!covered && !Perms.backgroundLocation(ctx)) requestBackground()
     }
     val fineLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val granted = it[Manifest.permission.ACCESS_FINE_LOCATION] == true
         answered(granted)
         // Android leaves "Allow all the time" out of its first question, so go on to the second.
-        if (granted && !Perms.backgroundLocation(ctx)) requestBackground()
+        // It may not know your first answer yet, and then it closes the second question unseen: ask again a bit later.
+        if (granted && !Perms.backgroundLocation(ctx)) {
+            retriesLeft = 2
+            requestBackground()
+        }
     }
 
     /** With the helper or Shizuku there, AutoSwitch can allow itself what you tapped Allow for. If that fails, [ask] Android. */
@@ -324,6 +350,8 @@ fun MainScreen(tick: Int) {
                     // Still here, so it wasn't installed again.
                     toast("That didn't work. Install the APK again with your phone's own installer.")
                 } else if (Perms.fineLocation(ctx)) {
+                    retriesLeft = 0
+                    askAgain = 0
                     requestBackground()
                 } else {
                     askedAt = SystemClock.elapsedRealtime()

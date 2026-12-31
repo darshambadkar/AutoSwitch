@@ -1,3 +1,4 @@
 Fixes the built-in helper: it starts by itself again if you tap "Pair again" and then change your mind, and starting it is more reliable because Android no longer drops the connection.
 If your place can't be watched, AutoSwitch now says why and no longer claims to be watching it.
 Switching Wi-Fi back on at home no longer counts as leaving while it connects.
+Setting up location: the "Allow all the time" page no longer gets skipped.
