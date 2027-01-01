@@ -524,11 +524,13 @@ object WirelessAdb {
         // The first tries can fail while Wireless debugging is still starting (say, right after the phone
         // restarted), and its port changes each time it's switched on, so look the port up again each time.
         connectError = ""
+        var restarted = false
         for (attempt in 1..3) {
             // Just switched on: Android may ask to allow this network, so give that time.
             var at = discover(ctx, if (wasOn || attempt > 1) 15_000 else 30_000)
-            if (at == null && toggle && wasOn) {
+            if (at == null && toggle && wasOn && !restarted && wirelessOn(ctx)) {
                 // On but silent (Wi-Fi changed, adbd stuck): restart it once.
+                restarted = true
                 runCatching {
                     Settings.Global.putInt(cr, ADB_WIFI, 0)
                     delay(1_500)
@@ -536,7 +538,11 @@ object WirelessAdb {
                 }
                 at = discover(ctx, 15_000)
             }
-            if (at == null) break
+            if (at == null) {
+                // Android keeps it off while it asks you to allow this network. On by now? Then you just did: look once more.
+                if (attempt == 1 && wirelessOn(ctx)) continue
+                break
+            }
             val ok = try {
                 tryConnect(mg, at.port, at.host)
             } catch (_: AdbPairingRequiredException) {
