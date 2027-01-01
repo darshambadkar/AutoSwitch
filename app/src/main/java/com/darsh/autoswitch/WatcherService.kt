@@ -23,10 +23,12 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Runs while AutoSwitch is on, except during sleep time. It registers a network callback and a
@@ -36,13 +38,18 @@ import kotlinx.coroutines.launch
  * - Your Wi-Fi drops while Wi-Fi is still on: wait the chosen delay, check again, then "leave".
  * - Wi-Fi is switched off at home: that is not leaving. Your place (geofence) takes over instead.
  * - One of your networks connects: "back home".
+ * - You're out at bedtime: sleep time starts when you're back on your Wi-Fi, or at your place for a minute.
  */
 class WatcherService : Service() {
 
     companion object {
         const val EXTRA_GRACE = "grace"
+        const val EXTRA_ARRIVED = "arrived"
         const val DEFAULT_GRACE_MS = 3_000L
         private const val WIFI_ON_GRACE_MS = 15_000L
+
+        /** At your place, how long Wi-Fi gets to connect before sleep time starts without it. */
+        private const val ARRIVED_MS = 60_000L
 
         @Volatile
         var instance: WatcherService? = null
@@ -69,8 +76,14 @@ class WatcherService : Service() {
     private var graceUntil = 0L
     private var lastTrusted: String? = null
 
-    /** Whether the place is being watched (null = not known yet, apply on first look). */
-    private var placeWatched: Boolean? = null
+    /** Wi-Fi is on, but not connected to one of your networks. */
+    @Volatile var offYourWifi = false
+        private set
+
+    private enum class Place { IGNORE, LEAVING, ARRIVING }
+
+    /** What the place is being watched for (null = not known yet, apply on first look). */
+    private var placeWatched: Place? = null
 
     /** The place can't be watched, e.g. Location couldn't be turned on. Try again once the helper or Shizuku is back. */
     @Volatile private var placeFailed = false
@@ -115,6 +128,7 @@ class WatcherService : Service() {
             )
             wifiStateRegistered = true
         }
+        if (intent?.getBooleanExtra(EXTRA_ARRIVED, false) == true) arrived()
         scheduleEvaluate()
         return START_STICKY
     }
@@ -248,13 +262,18 @@ class WatcherService : Service() {
     private fun evaluate() {
         val s = Store.settings.value
         if (!s.needsWatcher || Store.sleepActive.value) {
-            stopSelf()
+            // Not while the bedtime switches are still running: without this service Android may freeze the app halfway.
+            if (returnJob?.isCompleted != false) stopSelf()
             return
         }
         val presence = Store.state.value.presence
+        val sleepWaits = Store.sleepWaiting.value
+        // While sleep time waits for you to come home, your place tells when you do.
+        val awayPlace = if (sleepWaits && s.locationEnabled && s.hasPlace) Place.ARRIVING else Place.IGNORE
         val wifiOn = WifiHelper.wifiEnabled(this)
         val trusted = trustedNow(s)
         Store.setWifiOffAtHome(!wifiOn && presence == Presence.HOME && trusted == null)
+        offYourWifi = wifiOn && trusted == null && surelyOffYourWifi(s)
 
         // Home on Wi-Fi: the moment to (re)start the built-in helper, e.g. after a reboot.
         // Does nothing if it's running, isn't set up, or failed in the last few minutes.
@@ -264,17 +283,25 @@ class WatcherService : Service() {
             trusted != null -> {
                 lastTrusted = trusted
                 cancelLeave()
-                watchPlace(false)
+                watchPlace(Place.IGNORE)
                 notice("Home on $trusted. Switches when you leave.")
-                if (presence != Presence.HOME) comeHome(trusted)
+                if (presence != Presence.HOME || sleepWaits) comeHome(trusted)
             }
 
             !wifiOn -> {
                 // You switched Wi-Fi off. That isn't leaving; use the place instead (if there is one).
                 cancelLeave()
-                if (presence == Presence.HOME) {
+                if (presence == Presence.HOME && sleepWaits) {
+                    // You were home last. Your place can tell if you still are; without one, take that as home.
+                    if (awayPlace == Place.ARRIVING && !(placeWatched == awayPlace && placeFailed)) {
+                        watchPlace(awayPlace)
+                        notice(sleepNotice())
+                    } else {
+                        startSleep("Sleep time started")
+                    }
+                } else if (presence == Presence.HOME) {
                     val usePlace = s.locationEnabled && s.hasPlace
-                    watchPlace(usePlace)
+                    watchPlace(if (usePlace) Place.LEAVING else Place.IGNORE)
                     notice(
                         when {
                             !usePlace -> "Wi-Fi is off. Set a place to notice you leaving."
@@ -283,40 +310,56 @@ class WatcherService : Service() {
                         },
                     )
                 } else {
-                    watchPlace(false)
-                    notice("Away. Wi-Fi is off.")
+                    watchPlace(awayPlace)
+                    notice(if (sleepWaits) sleepNotice() else "Away. Wi-Fi is off.")
                 }
             }
 
             surelyOffYourWifi(s) -> {
-                watchPlace(false)
+                watchPlace(if (presence == Presence.HOME && s.wifiLeaveEnabled) Place.IGNORE else awayPlace)
                 when (presence) {
-                    Presence.HOME ->
-                        if (s.wifiLeaveEnabled) scheduleLeave(s.leaveDelaySec)
-                        else notice("Off your Wi-Fi. \"Leaving my Wi-Fi\" is turned off.")
+                    Presence.HOME -> when {
+                        s.wifiLeaveEnabled -> scheduleLeave(s.leaveDelaySec)
+                        sleepWaits -> notice(sleepNotice())
+                        else -> notice("Off your Wi-Fi. \"Leaving my Wi-Fi\" is turned off.")
+                    }
                     Presence.UNKNOWN -> {
                         Store.setPresence(Presence.AWAY, "Not on your Wi-Fi")
-                        notice("Away. Waiting for your Wi-Fi.")
+                        notice(if (sleepWaits) sleepNotice() else "Away. Waiting for your Wi-Fi.")
                     }
-                    Presence.AWAY -> notice("Away. Waiting for your Wi-Fi.")
+                    Presence.AWAY -> notice(if (sleepWaits) sleepNotice() else "Away. Waiting for your Wi-Fi.")
                 }
             }
+
+            // Connected to a Wi-Fi without a readable name. You were home and nothing says you left.
+            sleepWaits && presence == Presence.HOME && leaveJob?.isActive != true -> startSleep("Sleep time started")
 
             else -> notice("Can't read the Wi-Fi name. Is the helper or Shizuku running?")
         }
     }
 
-    private fun watchPlace(on: Boolean) {
-        if (placeWatched == on) return
-        placeWatched = on
+    private fun sleepNotice() =
+        if (arriveJob?.isActive == true) "At your place. Sleep time starts when Wi-Fi connects, or in a minute."
+        else "Sleep time starts when you're home."
+
+    private fun watchPlace(what: Place) {
+        if (placeWatched == what) return
+        placeWatched = what
         placeFailed = false
         val ctx = this
         scope.launch {
-            if (!on) {
+            if (what == Place.IGNORE) {
                 Geo.remove(ctx)
                 return@launch
             }
+            val arriving = what == Place.ARRIVING
             if (!Perms.locationOn(ctx)) {
+                // You chose to have Location off while you're out, so only your Wi-Fi tells that you're home.
+                if (arriving && Store.settings.value.leaveActions[Toggle.LOCATION] == Mode.OFF) {
+                    placeFailed = true
+                    poke()
+                    return@launch
+                }
                 val r = Actions.run(ctx, mapOf(Toggle.LOCATION to Mode.ON))
                 if (r.any { !it.ok }) {
                     placeFailed = true
@@ -324,11 +367,12 @@ class WatcherService : Service() {
                     poke() // to say so in the notification
                     return@launch
                 }
-                Store.log("Wi-Fi is off: turned Location on", "So AutoSwitch can notice you leaving your place.")
-            } else {
+                if (arriving) Store.log("Out during sleep time: turned Location on", "So AutoSwitch can notice you reaching your place.")
+                else Store.log("Wi-Fi is off: turned Location on", "So AutoSwitch can notice you leaving your place.")
+            } else if (!arriving) {
                 Store.log("Wi-Fi is off: watching your place", "Turning Wi-Fi off doesn't count as leaving.")
             }
-            val problem = Geo.add(ctx, Store.settings.value) ?: return@launch
+            val problem = Geo.add(ctx, Store.settings.value, arriving) ?: return@launch
             placeFailed = true
             Store.log("Couldn't watch your place", problem, ok = false)
             poke() // to say so in the notification
@@ -337,17 +381,50 @@ class WatcherService : Service() {
 
     private var returnJob: Job? = null
 
-    private fun comeHome(ssid: String) {
-        if (returnJob?.isActive == true) return
+    /** Something changed while coming home was still being handled. */
+    private var returnAgain = false
+
+    private fun comeHome(ssid: String) = homeWork { Engine.onReturn(this, ssid) }
+
+    private fun startSleep(title: String) = homeWork { Engine.startSleep(this, title) }
+
+    private fun homeWork(block: suspend () -> Unit) {
+        if (returnJob?.isCompleted == false) {
+            returnAgain = true
+            return
+        }
         // The screen is often off when you get home. A short wake lock lets the switching finish.
         holdWakeLock(30_000L)
         returnJob = scope.launch {
-            try {
-                Engine.onReturn(this@WatcherService, ssid)
-            } finally {
-                if (leaveJob?.isActive != true) releaseWakeLock()
+            // Starting sleep time stops this watcher, and that mustn't cut the switching short.
+            withContext(NonCancellable) { block() }
+        }.also { job ->
+            job.invokeOnCompletion {
+                releaseWakeLock()
+                // Also stops the watcher if it has nothing to do any more.
+                if (instance === this && (returnAgain || Store.sleepActive.value)) scheduleEvaluate()
+                returnAgain = false
             }
         }
+    }
+
+    private var arriveJob: Job? = null
+
+    /** Sleep time was waiting and you're at your place. Wi-Fi may not reach you yet, so give it a minute to connect. */
+    fun arrived() = main.post {
+        if (!Store.sleepWaiting.value || arriveJob?.isActive == true) return@post
+        holdWakeLock(ARRIVED_MS + 30_000L)
+        arriveJob = scope.launch {
+            delay(ARRIVED_MS)
+            startSleep("At your place, sleep time started")
+        }.also { job -> job.invokeOnCompletion { releaseWakeLock() } }
+        scheduleEvaluate()
+    }
+
+    /** You left your place again within that minute, so you were only passing by. */
+    fun passedBy() = main.post {
+        arriveJob?.cancel()
+        scheduleEvaluate()
     }
 
     private fun scheduleLeave(delaySec: Int) {
@@ -365,15 +442,14 @@ class WatcherService : Service() {
             ) {
                 Engine.onLeave(this@WatcherService, "Left $name")
             }
-            releaseWakeLock()
             scheduleEvaluate()
-        }
+        }.also { job -> job.invokeOnCompletion { releaseWakeLock() } }
     }
 
     private fun cancelLeave() {
-        if (leaveJob?.isActive == true) leaveJob?.cancel()
+        leaveJob?.cancel()
         leaveJob = null
-        if (returnJob?.isActive != true) releaseWakeLock()
+        releaseWakeLock()
     }
 
     private fun holdWakeLock(ms: Long) {
@@ -385,7 +461,9 @@ class WatcherService : Service() {
         wl.acquire(ms)
     }
 
+    /** Lets the phone sleep again, unless something else here still needs it awake. */
     private fun releaseWakeLock() {
+        if (listOf(leaveJob, returnJob, arriveJob).any { it?.isCompleted == false }) return
         wakeLock?.let { if (it.isHeld) it.release() }
     }
 

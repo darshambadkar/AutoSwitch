@@ -3,6 +3,7 @@ package com.darsh.autoswitch
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +25,16 @@ object Engine {
             if (!s.enabled || Store.sleepActive.value) return
             val prev = Store.state.value.presence
             Store.setPresence(Presence.HOME, ssid)
+            if (Store.sleepWaiting.value) {
+                val started =
+                    if (prev == Presence.HOME) Sleep.start(ctx, "Sleep time started")
+                    else Sleep.start(ctx, "Back on $ssid, sleep time started", s.returnActions)
+                if (started) {
+                    Notifications.cancel(ctx, Notifications.ID_LEAVE)
+                    unregister(ctx)
+                    return
+                }
+            }
             if (prev != Presence.HOME) {
                 val results = Actions.run(ctx, s.returnActions)
                 remember(Missed.HOME, results)
@@ -34,6 +45,20 @@ object Engine {
         }
     }
 
+    /** You're home without your Wi-Fi, e.g. it's switched off. Starts sleep time if that was waiting for you. */
+    suspend fun startSleep(ctx: Context, title: String) {
+        mutex.withLock {
+            if (!Sleep.start(ctx, title)) return
+            Notifications.cancel(ctx, Notifications.ID_LEAVE)
+            unregister(ctx)
+        }
+    }
+
+    @Volatile private var leftAt = 0L
+
+    /** You left a short while ago, so you may still be near your place without being on your way home. */
+    val justLeft get() = leftAt != 0L && SystemClock.elapsedRealtime() - leftAt < 15 * 60_000L
+
     /** You left your Wi-Fi or your place. */
     suspend fun onLeave(ctx: Context, reason: String) {
         mutex.withLock {
@@ -41,6 +66,7 @@ object Engine {
             if (!s.enabled || Store.sleepActive.value) return
             if (Store.state.value.presence == Presence.AWAY) return
             Store.setPresence(Presence.AWAY, reason)
+            leftAt = SystemClock.elapsedRealtime()
             // You've left, so the place no longer matters until you're back on your Wi-Fi.
             // Dropping the geofence means Play services does no location work for us while away.
             Geo.remove(ctx)
@@ -49,7 +75,8 @@ object Engine {
             remember(Missed.AWAY, results)
             report(ctx, s, reason, results, Notifications.ID_LEAVE)
             Notifications.cancel(ctx, Notifications.ID_RETURN)
-            WatcherService.instance?.poke()
+            // Only when sleep time waits for you is the place watched again, to notice you coming home.
+            WatcherService.instance?.poke(force = Store.sleepWaiting.value)
         }
     }
 
@@ -59,6 +86,8 @@ object Engine {
         val keep = when (what) {
             Missed.HOME, Missed.AWAY -> Store.missed intersect setOf(Missed.WAKE, Missed.UNPLUG)
             Missed.UNPLUG -> Store.missed
+            // Came home during sleep time: both are still to do.
+            Missed.BEDTIME -> if (results.any(ActionResult::notReady)) Store.missed intersect setOf(Missed.HOME) else emptySet()
             else -> emptySet()
         }
         Store.setMissed(if (results.any(ActionResult::notReady)) keep + what else keep)
@@ -76,6 +105,7 @@ object Engine {
             val presence = Store.state.value.presence
             var actions = if (Missed.UNPLUG in missed) SAVER_ON else emptyMap()
             if (Store.sleepActive.value) {
+                if (Missed.HOME in missed && presence == Presence.HOME) actions = actions + s.returnActions.filterValues { it != Mode.SKIP }
                 if (Missed.BEDTIME in missed) actions = actions + s.sleepActions.filterValues { it != Mode.SKIP }
             } else {
                 if (Missed.WAKE in missed) actions = actions + s.effectiveWakeActions.filterValues { it != Mode.SKIP }
@@ -142,8 +172,9 @@ object Engine {
      * [fromUi] means the app is open, so we may also work out where you are right now.
      */
     suspend fun arm(ctx: Context, fromUi: Boolean, bootGraceMs: Long = 0L) {
+        if (fromUi) lookWhereYouAre(ctx) // first, because sleep time only starts when you're home
         // Start or end sleep time if the clock says so, and set the alarm for the next change.
-        val woke = Sleep.sync(ctx)
+        val woke = Sleep.sync(ctx, unsure = bootGraceMs > 0)
         val s = Store.settings.value
         if (!s.enabled) {
             Store.setMissed(emptySet())
@@ -152,26 +183,14 @@ object Engine {
             UnplugService.start(ctx) // e.g. after a restart
         }
         if (!s.enabled || Store.sleepActive.value) {
-            // Off or asleep: nothing is registered, so nothing can wake AutoSwitch except its one alarm.
-            Geo.remove(ctx)
-            Store.setWifiOffAtHome(false)
-            stopWatcher(ctx)
+            unregister(ctx)
             return
         }
 
         if (woke) resumeAfterSleep(ctx, s)
 
-        if (fromUi && Store.state.value.presence == Presence.UNKNOWN && s.ssids.isNotEmpty()) {
-            val snap = WifiHelper.snapshot(ctx)
-            val trusted = snap.known.firstOrNull { s.isTrusted(it) }
-            when {
-                trusted != null -> Store.setPresence(Presence.HOME, trusted)
-                !snap.hasUnknown -> Store.setPresence(Presence.AWAY, "Not on your Wi-Fi")
-            }
-        }
-
-        // The place is only watched while you're home with Wi-Fi off; the watcher decides that.
-        val away = Store.state.value.presence == Presence.AWAY
+        // The place is only watched while you're home with Wi-Fi off, or out during sleep time; the watcher decides that.
+        val away = Store.state.value.presence == Presence.AWAY && !Store.sleepWaiting.value
         if (!s.locationEnabled || !s.hasPlace || away) {
             Geo.remove(ctx)
             Store.setWifiOffAtHome(false)
@@ -182,6 +201,25 @@ object Engine {
             WatcherService.instance?.poke(force = true)
         } else {
             stopWatcher(ctx)
+        }
+    }
+
+    /** Off or asleep: nothing stays registered, so nothing can wake AutoSwitch except its one alarm. */
+    private suspend fun unregister(ctx: Context) {
+        Geo.remove(ctx)
+        Store.setWifiOffAtHome(false)
+        stopWatcher(ctx)
+    }
+
+    /** The app is open and it isn't known yet whether you're home: look right away. */
+    private suspend fun lookWhereYouAre(ctx: Context) {
+        val s = Store.settings.value
+        if (!s.enabled || Store.sleepActive.value || s.ssids.isEmpty() || Store.state.value.presence != Presence.UNKNOWN) return
+        val snap = WifiHelper.snapshot(ctx)
+        val trusted = snap.known.firstOrNull { s.isTrusted(it) }
+        when {
+            trusted != null -> Store.setPresence(Presence.HOME, trusted)
+            !snap.hasUnknown -> Store.setPresence(Presence.AWAY, "Not on your Wi-Fi")
         }
     }
 
@@ -206,13 +244,16 @@ object Engine {
         }
     }
 
-    fun startWatcher(ctx: Context, graceMs: Long = WatcherService.DEFAULT_GRACE_MS) {
+    /** [arrived]: you just got to your place. */
+    fun startWatcher(ctx: Context, graceMs: Long = WatcherService.DEFAULT_GRACE_MS, arrived: Boolean = false) {
         if (Store.sleepActive.value) return
         WatcherService.instance?.let {
-            it.poke()
+            if (arrived) it.arrived() else it.poke()
             return
         }
-        val intent = Intent(ctx, WatcherService::class.java).putExtra(WatcherService.EXTRA_GRACE, graceMs)
+        val intent = Intent(ctx, WatcherService::class.java)
+            .putExtra(WatcherService.EXTRA_GRACE, graceMs)
+            .putExtra(WatcherService.EXTRA_ARRIVED, arrived)
         try {
             ContextCompat.startForegroundService(ctx, intent)
             Notifications.cancel(ctx, Notifications.ID_PROBLEM)

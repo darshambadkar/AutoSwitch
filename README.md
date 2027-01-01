@@ -28,7 +28,8 @@ Package `com.darsh.autoswitch`
 - **Wi-Fi switched off at home** doesn't count as leaving. If you set a place, leaving that place
   counts instead.
 - **Sleep time (optional):** every night (11 PM to 7 AM by default) it switches what you choose,
-  then stops completely until the morning.
+  then stops completely until the morning. If you're out at bedtime, it waits until you're back on
+  your Wi-Fi, or at your place for a minute. If you stay out all night, it's skipped.
 - For every situation you pick **On**, **Off** or **Skip** for each switch.
 
 ## How to use
@@ -142,8 +143,10 @@ geofencing.
 
 - The watcher does nothing until Wi-Fi connects, drops or is switched off. It runs while AutoSwitch
   is on, except during sleep time.
-- The place, if you set one, is only watched while you're home with Wi-Fi switched off.
-- During sleep time nothing runs at all, apart from one alarm at each end.
+- The place, if you set one, is only watched while you're home with Wi-Fi switched off, or out during
+  sleep time.
+- During sleep time nothing runs at all, apart from one alarm at each end. If you're out at bedtime,
+  the watcher stays on until you're home.
 - Android refuses to turn Battery Saver on while charging. If it's due then, AutoSwitch waits for you to
   unplug and turns it on. It only waits while the phone is on charger power, so that costs no battery.
 

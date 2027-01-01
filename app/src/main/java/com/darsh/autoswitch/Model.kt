@@ -86,6 +86,7 @@ object Store {
     private val _state = MutableStateFlow(StateInfo())
     private val _log = MutableStateFlow<List<LogEntry>>(emptyList())
     private val _sleepActive = MutableStateFlow(false)
+    private val _sleepWaiting = MutableStateFlow(false)
     private val _wifiOffAtHome = MutableStateFlow(false)
 
     /** You're home but Wi-Fi is switched off, so your place is used to tell when you leave. */
@@ -97,6 +98,9 @@ object Store {
 
     /** True between the start and end of sleep time, once bedtime has been handled. */
     val sleepActive: StateFlow<Boolean> = _sleepActive.asStateFlow()
+
+    /** It's sleep time but you're out, so it starts once you're home. */
+    val sleepWaiting: StateFlow<Boolean> = _sleepWaiting.asStateFlow()
 
     val settings: StateFlow<Settings> = _settings.asStateFlow()
     val state: StateFlow<StateInfo> = _state.asStateFlow()
@@ -140,6 +144,7 @@ object Store {
         )
         _log.value = readLog()
         _sleepActive.value = prefs.getBoolean("sleep_active", false)
+        _sleepWaiting.value = prefs.getBoolean("sleep_waiting", false)
         _standIn.value = prefs.getBoolean("stand_in", false)
         val chosen = prefs.getString("switcher", null)?.let { runCatching { Switcher.valueOf(it) }.getOrNull() }
         if (chosen != null) _switcher.value = chosen else setSwitcher(Shell.firstChoice(context))
@@ -230,9 +235,10 @@ object Store {
     }
 
     @Synchronized
-    fun setSleepActive(on: Boolean) {
-        prefs.edit().putBoolean("sleep_active", on).commit()
-        _sleepActive.value = on
+    fun setSleep(active: Boolean = false, waiting: Boolean = false) {
+        prefs.edit().putBoolean("sleep_active", active).putBoolean("sleep_waiting", waiting).commit()
+        _sleepActive.value = active
+        _sleepWaiting.value = waiting
     }
 
     // ---------- missed switching ----------

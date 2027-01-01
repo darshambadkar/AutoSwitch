@@ -56,7 +56,10 @@ private fun BroadcastReceiver.work(block: suspend () -> Unit) {
     }
 }
 
-/** Google Play services sends this when you leave your place (only watched while Wi-Fi is off at home). */
+/**
+ * Google Play services sends this when you leave your place (only watched while Wi-Fi is off at home),
+ * or when you reach it (only watched while sleep time waits for you to come home).
+ */
 class GeofenceReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val ctx = context.applicationContext
@@ -67,9 +70,16 @@ class GeofenceReceiver : BroadcastReceiver() {
             }
             return
         }
-        if (event.geofenceTransition != Geofence.GEOFENCE_TRANSITION_EXIT) return
         val s = Store.settings.value
         if (!s.enabled || !s.locationEnabled || Store.sleepActive.value) return
+        if (Store.sleepWaiting.value) {
+            when (event.geofenceTransition) {
+                Geofence.GEOFENCE_TRANSITION_ENTER -> Engine.startWatcher(ctx, arrived = true)
+                Geofence.GEOFENCE_TRANSITION_EXIT -> WatcherService.instance?.passedBy()
+            }
+            return
+        }
+        if (event.geofenceTransition != Geofence.GEOFENCE_TRANSITION_EXIT) return
         work {
             // Location can drift indoors. If you're still on your Wi-Fi you haven't really left.
             val snap = WifiHelper.snapshot(ctx)

@@ -5,7 +5,7 @@ AutoSwitch turns mobile data, Bluetooth, Wi-Fi, Battery Saver and Location on or
 <li><b>When you leave:</b> you lose all of your Wi-Fi networks for longer than a delay you choose. By default it turns mobile data on.</li>
 <li><b>When you're back:</b> you connect to one of your networks again. By default it turns mobile data and Bluetooth off.</li>
 <li><b>Wi-Fi switched off at home</b> doesn't count as leaving. If you set a place, leaving that place counts instead.</li>
-<li><b>Sleep time (optional):</b> every night it switches what you choose, then stops completely until the morning.</li>
+<li><b>Sleep time (optional):</b> every night it switches what you choose, then stops completely until the morning. If you're out, it waits until you're home.</li>
 </ul>
 For every situation you pick On, Off or Skip for each switch.
 

@@ -214,6 +214,7 @@ fun MainScreen(tick: Int) {
     val state by Store.state.collectAsStateWithLifecycle()
     val log by Store.log.collectAsStateWithLifecycle()
     val sleeping by Store.sleepActive.collectAsStateWithLifecycle()
+    val sleepWaits by Store.sleepWaiting.collectAsStateWithLifecycle()
     val wifiOffAtHome by Store.wifiOffAtHome.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
 
@@ -406,7 +407,7 @@ fun MainScreen(tick: Int) {
         ) {
             // The keys keep your place when a card above appears or goes away.
             item(key = "status") {
-                StatusCard(settings, state, sleeping, wifiOffAtHome) { on ->
+                StatusCard(settings, state, sleeping, sleepWaits, wifiOffAtHome) { on ->
                     if (on) Store.setPresence(Presence.UNKNOWN, "")
                     change(rearm = true) { it.copy(enabled = on) }
                 }
@@ -544,7 +545,7 @@ fun MainScreen(tick: Int) {
                 item(key = "bedtime") {
                     ActionsCard(
                         title = "At bedtime",
-                        subtitle = "Switched when sleep time starts.",
+                        subtitle = "Switched when sleep time starts. If you're out, that's when you get home.",
                         actions = settings.sleepActions,
                         noOff = setOf(Toggle.LOCATION),
                         warning = null,
@@ -666,8 +667,16 @@ private fun SwitchRow(
 // ---------------------------------------------------------------- status
 
 @Composable
-private fun StatusCard(settings: Settings, state: StateInfo, sleeping: Boolean, wifiOff: Boolean, onToggle: (Boolean) -> Unit) {
+private fun StatusCard(
+    settings: Settings,
+    state: StateInfo,
+    sleeping: Boolean,
+    sleepWaits: Boolean,
+    wifiOff: Boolean,
+    onToggle: (Boolean) -> Unit,
+) {
     val on = settings.enabled
+    val usesPlace = settings.locationEnabled && settings.hasPlace
     val (icon, headline, body) = when {
         !on -> Triple(Icons.Rounded.PauseCircle, "Paused", "Nothing will switch until you turn AutoSwitch on.")
         sleeping -> Triple(
@@ -676,10 +685,15 @@ private fun StatusCard(settings: Settings, state: StateInfo, sleeping: Boolean, 
         )
         settings.ssids.isEmpty() ->
             Triple(Icons.Rounded.HourglassEmpty, "Almost ready", "Add your Wi-Fi network below.")
+        sleepWaits ->
+            Triple(
+                Icons.Rounded.Bedtime, if (state.presence == Presence.AWAY) "Away" else "Waiting",
+                "Sleep time starts when you're back on your Wi-Fi${if (usesPlace) " or at your place" else ""}.",
+            )
         state.presence == Presence.HOME && wifiOff ->
             Triple(
                 Icons.Rounded.Home, "Home, Wi-Fi off",
-                if (settings.locationEnabled && settings.hasPlace) "Turning Wi-Fi off isn't leaving. Your place tells when you leave."
+                if (usesPlace) "Turning Wi-Fi off isn't leaving. Your place tells when you leave."
                 else "Turning Wi-Fi off isn't leaving. Set a place below so AutoSwitch can tell when you leave.",
             )
         state.presence == Presence.HOME ->
@@ -1113,7 +1127,7 @@ private fun SleepCard(
         SwitchRow(
             Icons.Rounded.Bedtime, "Sleep time",
             "Every night AutoSwitch stops completely: no watcher, no location, no Wi-Fi wake-ups. " +
-                "One alarm in the morning starts it again.",
+                "One alarm in the morning starts it again. If you're out, it waits until you're home.",
             settings.sleepEnabled, onEnabled,
         )
         AnimatedVisibility(settings.sleepEnabled) {
@@ -1126,7 +1140,7 @@ private fun SleepCard(
                 val minutes = Math.floorMod(settings.sleepEndMin - settings.sleepStartMin, 24 * 60)
                 Text(
                     if (minutes == 0) "Pick different start and end times."
-                    else "${formatDuration(minutes)} every night with no battery use from AutoSwitch.",
+                    else "${formatDuration(minutes)} with no battery use from AutoSwitch, every night you're home.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1369,13 +1383,14 @@ private fun MoreCard(notify: Boolean, onNotify: (Boolean) -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                "Sleep time (optional): nothing runs and nothing is registered. The only thing left is one alarm at each end.",
+                "Sleep time (optional): nothing runs and nothing is registered. The only thing left is one alarm at each end. " +
+                    "If you're out at bedtime, the watcher stays on until you're home.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
                 "Place (optional): Google Play services checks your location every few minutes, only while you're " +
-                    "home with Wi-Fi switched off. The rest of the time, no location is used.",
+                    "home with Wi-Fi switched off or out during sleep time. The rest of the time, no location is used.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

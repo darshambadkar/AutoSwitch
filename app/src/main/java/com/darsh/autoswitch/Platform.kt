@@ -188,7 +188,8 @@ object WifiHelper {
 
 /**
  * Geofence around your place, handled by Google Play services' low-power location.
- * Only registered while you're home with Wi-Fi switched off.
+ * Only registered while you're home with Wi-Fi switched off, to notice you leaving, or while sleep
+ * time waits for you to come home, to notice you arriving.
  */
 object Geo {
     private const val FENCE_ID = "place"
@@ -201,9 +202,9 @@ object Geo {
 
     private const val NEEDS_PERMISSION = "Allow location \"All the time\" for AutoSwitch."
 
-    /** Starts watching your place. Returns null if that worked, or else what's wrong. */
+    /** Starts watching your place for you leaving or [arriving]. Returns null if that worked, or else what's wrong. */
     @SuppressLint("MissingPermission")
-    suspend fun add(ctx: Context, s: com.darsh.autoswitch.Settings): String? {
+    suspend fun add(ctx: Context, s: com.darsh.autoswitch.Settings, arriving: Boolean): String? {
         val lat = s.lat ?: return "No place is set."
         val lng = s.lng ?: return "No place is set."
         if (!Perms.fineLocation(ctx) || !Perms.backgroundLocation(ctx)) return NEEDS_PERMISSION
@@ -211,14 +212,25 @@ object Geo {
             .setRequestId(FENCE_ID)
             .setCircularRegion(lat, lng, s.radiusM.toFloat())
             .setExpirationDuration(Geofence.NEVER_EXPIRE)
-            .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_EXIT)
+            .setTransitionTypes(
+                if (arriving) Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT
+                else Geofence.GEOFENCE_TRANSITION_EXIT,
+            )
             // A relaxed 5-minute delivery window lets Play services check location rarely
             // and batch the work with other apps, which is the cheapest setting it offers.
-            .setNotificationResponsiveness(300_000)
+            // Coming home is only watched on nights you're out, and shouldn't take that long.
+            .setNotificationResponsiveness(if (arriving) 120_000 else 300_000)
             .build()
         val req = GeofencingRequest.Builder()
-            // If you're already outside when Wi-Fi goes off, count that as leaving straight away.
-            .setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_EXIT)
+            .setInitialTrigger(
+                when {
+                    // If you're already outside when Wi-Fi goes off, count that as leaving straight away.
+                    !arriving -> GeofencingRequest.INITIAL_TRIGGER_EXIT
+                    // You've only just left and may still be near: wait until you've been away and come back.
+                    Engine.justLeft -> 0
+                    else -> GeofencingRequest.INITIAL_TRIGGER_ENTER
+                },
+            )
             .addGeofence(fence)
             .build()
         return runCatching {
