@@ -200,7 +200,7 @@ private fun Toggle.icon(): ImageVector = when (this) {
 
 /** For switching started on the screen. It has to go on when Android redraws the screen halfway,
  *  which Battery Saver causes by switching the dark theme too. */
-private val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+internal val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
 /** Messages for the bar at the bottom. They wait here while the screen is redrawn. */
 private val messages = Channel<String>(Channel.BUFFERED)

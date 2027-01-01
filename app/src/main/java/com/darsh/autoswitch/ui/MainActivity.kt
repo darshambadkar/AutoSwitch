@@ -7,7 +7,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.lifecycle.lifecycleScope
 import com.darsh.autoswitch.App
 import com.darsh.autoswitch.Engine
 import kotlinx.coroutines.launch
@@ -24,7 +23,7 @@ class MainActivity : ComponentActivity() {
     private val onPermission = Shizuku.OnRequestPermissionResultListener { _, _ ->
         tick.intValue++
         (application as App).shizukuReady()
-        lifecycleScope.launch { Engine.arm(applicationContext, fromUi = true) }
+        work.launch { Engine.arm(applicationContext, fromUi = true) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -38,7 +37,7 @@ class MainActivity : ComponentActivity() {
                 MainScreen(tick = tick.intValue)
             }
         }
-        lifecycleScope.launch { Engine.arm(applicationContext, fromUi = true) }
+        work.launch { Engine.arm(applicationContext, fromUi = true) }
     }
 
     override fun onResume() {
