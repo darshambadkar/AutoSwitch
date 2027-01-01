@@ -5,6 +5,7 @@ import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import com.google.android.gms.location.Geofence
 import com.google.android.gms.location.GeofenceStatusCodes
 import com.google.android.gms.location.GeofencingEvent
@@ -42,17 +43,27 @@ class App : Application() {
 
 private val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-/** Keeps the process alive just long enough to finish [block], then lets it sleep again. */
-private fun BroadcastReceiver.work(block: suspend () -> Unit) {
+/**
+ * Keeps the phone awake just long enough to finish [block], then lets it sleep again. Android gives a
+ * receiver a minute. What takes longer (e.g. the helper has to be started first) is never cut off:
+ * it carries on, and the watcher keeps the app running meanwhile.
+ */
+private fun BroadcastReceiver.work(ctx: Context, block: suspend () -> Unit) {
     val pending = goAsync()
-    receiverScope.launch {
+    val awake = ctx.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoSwitch:event")
+    awake.acquire(180_000L)
+    val job = receiverScope.launch {
         try {
-            withTimeoutOrNull(50_000) { block() }
+            block()
         } catch (t: Throwable) {
             Store.log("Something went wrong", t.message ?: t.javaClass.simpleName, ok = false)
         } finally {
-            pending.finish()
+            if (awake.isHeld) awake.release()
         }
+    }
+    receiverScope.launch {
+        withTimeoutOrNull(50_000) { job.join() }
+        pending.finish()
     }
 }
 
@@ -80,7 +91,7 @@ class GeofenceReceiver : BroadcastReceiver() {
             return
         }
         if (event.geofenceTransition != Geofence.GEOFENCE_TRANSITION_EXIT) return
-        work {
+        work(ctx) {
             // Location can drift indoors. If you're still on your Wi-Fi you haven't really left.
             val snap = WifiHelper.snapshot(ctx)
             val stillOn = snap.known.firstOrNull { s.isTrusted(it) }
@@ -99,7 +110,7 @@ class GeofenceReceiver : BroadcastReceiver() {
 class SleepReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val ctx = context.applicationContext
-        work { Engine.arm(ctx, fromUi = false) }
+        work(ctx) { Engine.arm(ctx, fromUi = false) }
     }
 }
 
@@ -110,7 +121,7 @@ class BootReceiver : BroadcastReceiver() {
         val ctx = context.applicationContext
         if (!Store.settings.value.enabled) return
         val boot = intent.action == Intent.ACTION_BOOT_COMPLETED
-        work {
+        work(ctx) {
             // After a reboot, Wi-Fi takes a while to reconnect. Don't mistake that for leaving.
             Engine.arm(ctx, fromUi = false, bootGraceMs = if (boot) 90_000L else 0L)
         }

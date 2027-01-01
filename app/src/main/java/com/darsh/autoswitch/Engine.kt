@@ -10,9 +10,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** The small state machine: HOME (on one of your networks) and AWAY. */
 object Engine {
@@ -187,8 +189,6 @@ object Engine {
             return
         }
 
-        if (woke) resumeAfterSleep(ctx, s)
-
         // The place is only watched while you're home with Wi-Fi off, or out during sleep time; the watcher decides that.
         val away = Store.state.value.presence == Presence.AWAY && !Store.sleepWaiting.value
         if (!s.locationEnabled || !s.hasPlace || away) {
@@ -197,11 +197,17 @@ object Engine {
         }
 
         if (s.needsWatcher) {
-            startWatcher(ctx, if (bootGraceMs > 0) bootGraceMs else WatcherService.DEFAULT_GRACE_MS)
-            WatcherService.instance?.poke(force = true)
+            val grace = when {
+                bootGraceMs > 0 -> bootGraceMs
+                woke && s.effectiveWakeActions[Toggle.WIFI] == Mode.ON -> AFTER_SLEEP_GRACE_MS
+                else -> WatcherService.DEFAULT_GRACE_MS
+            }
+            startWatcher(ctx, grace)
+            WatcherService.instance?.poke(force = true, graceMs = if (woke) grace else 0L)
         } else {
             stopWatcher(ctx)
         }
+        if (woke) resumeAfterSleep(ctx, s)
     }
 
     /** Off or asleep: nothing stays registered, so nothing can wake AutoSwitch except its one alarm. */
@@ -214,7 +220,9 @@ object Engine {
     /** The app is open and it isn't known yet whether you're home: look right away. */
     private suspend fun lookWhereYouAre(ctx: Context) {
         val s = Store.settings.value
-        if (!s.enabled || Store.sleepActive.value || s.ssids.isEmpty() || Store.state.value.presence != Presence.UNKNOWN) return
+        if (!s.enabled || Store.sleepActive.value || s.ssids.isEmpty()) return
+        val now = Store.state.value
+        if (now.presence != Presence.UNKNOWN || now.detail == AFTER_SLEEP) return // known, or the watcher is at it
         val snap = WifiHelper.snapshot(ctx)
         val trusted = snap.known.firstOrNull { s.isTrusted(it) }
         when {
@@ -223,26 +231,26 @@ object Engine {
         }
     }
 
-    /** After sleep time, work out where you are and apply the matching home or away switches. */
+    /** Kept with the unknown presence after sleep time: once it's clear you're not home, the away switches are due. */
+    const val AFTER_SLEEP = "Away from your Wi-Fi after sleep time"
+
+    /** The watcher works out where you are after sleep time. If Android didn't let it start, look once here. */
     private suspend fun resumeAfterSleep(ctx: Context, s: Settings) {
-        Store.setPresence(Presence.UNKNOWN, "")
         if (s.ssids.isEmpty()) return
-        var snap = WifiHelper.snapshot(ctx)
-        if (!snap.connected && s.effectiveWakeActions[Toggle.WIFI] == Mode.ON) {
-            // Wi-Fi was just switched back on: give it up to 20 s to reconnect.
-            repeat(10) {
-                if (snap.connected) return@repeat
-                delay(2_000)
-                snap = WifiHelper.snapshot(ctx)
-            }
-        }
+        // Stays awake until that's known; the watcher gives Wi-Fi time to reconnect.
+        withTimeoutOrNull(AFTER_SLEEP_GRACE_MS + 10_000) { Store.state.first { it.presence != Presence.UNKNOWN } }
+        if (WatcherService.instance != null || Store.state.value.presence != Presence.UNKNOWN) return
+        val snap = WifiHelper.snapshot(ctx)
         val trusted = snap.known.firstOrNull { s.isTrusted(it) }
         when {
             trusted != null -> onReturn(ctx, trusted)
-            !snap.hasUnknown -> onLeave(ctx, "Away from your Wi-Fi after sleep time")
+            !snap.hasUnknown -> onLeave(ctx, AFTER_SLEEP)
             // Connected, but the name is hidden: wait for the next Wi-Fi event to decide.
         }
     }
+
+    /** How long Wi-Fi gets to reconnect when sleep time ends and switches it back on. */
+    private const val AFTER_SLEEP_GRACE_MS = 20_000L
 
     /** [arrived]: you just got to your place. */
     fun startWatcher(ctx: Context, graceMs: Long = WatcherService.DEFAULT_GRACE_MS, arrived: Boolean = false) {

@@ -133,9 +133,10 @@ class WatcherService : Service() {
         return START_STICKY
     }
 
-    /** Look again (settings changed, a receiver fired). [force] re-applies the place watch too. */
-    fun poke(force: Boolean = false) = main.post {
+    /** Look again (settings changed, a receiver fired). [force] re-applies the place watch too. [graceMs]: give Wi-Fi time to connect. */
+    fun poke(force: Boolean = false, graceMs: Long = 0L) = main.post {
         if (force) placeWatched = null
+        if (graceMs > 0) graceUntil = maxOf(graceUntil, SystemClock.elapsedRealtime() + graceMs)
         scheduleEvaluate()
     }
 
@@ -261,9 +262,14 @@ class WatcherService : Service() {
 
     private fun evaluate() {
         val s = Store.settings.value
+        if (Sleep.busy) {
+            // Decide (or stop) after the bedtime or wake-up switches: without this service Android may freeze the app halfway.
+            main.removeCallbacks(evaluateRunnable)
+            main.postDelayed(evaluateRunnable, 1_000)
+            return
+        }
         if (!s.needsWatcher || Store.sleepActive.value) {
-            // Not while the bedtime switches are still running: without this service Android may freeze the app halfway.
-            if (returnJob?.isCompleted != false) stopSelf()
+            stopSelf()
             return
         }
         val presence = Store.state.value.presence
@@ -278,6 +284,12 @@ class WatcherService : Service() {
         // Home on Wi-Fi: the moment to (re)start the built-in helper, e.g. after a reboot.
         // Does nothing if it's running, isn't set up, or failed in the last few minutes.
         if (networks.isNotEmpty() && (trusted != null || presence == Presence.HOME)) WirelessAdb.autoStart(this)
+
+        // Sleep time is over and you're not home: the away switches are still to do.
+        if (presence == Presence.UNKNOWN && Store.state.value.detail == Engine.AFTER_SLEEP && (!wifiOn || offYourWifi)) {
+            homeWork { Engine.onLeave(this, Engine.AFTER_SLEEP) }
+            return
+        }
 
         when {
             trusted != null -> {
@@ -393,16 +405,16 @@ class WatcherService : Service() {
             returnAgain = true
             return
         }
-        // The screen is often off when you get home. A short wake lock lets the switching finish.
-        holdWakeLock(30_000L)
+        // The screen is often off when you get home. A wake lock lets the switching finish, and is released
+        // as soon as it has. It can take a while if the helper has to be started first.
+        holdWakeLock(120_000L)
         returnJob = scope.launch {
             // Starting sleep time stops this watcher, and that mustn't cut the switching short.
             withContext(NonCancellable) { block() }
         }.also { job ->
             job.invokeOnCompletion {
                 releaseWakeLock()
-                // Also stops the watcher if it has nothing to do any more.
-                if (instance === this && (returnAgain || Store.sleepActive.value)) scheduleEvaluate()
+                if (instance === this && returnAgain) scheduleEvaluate()
                 returnAgain = false
             }
         }

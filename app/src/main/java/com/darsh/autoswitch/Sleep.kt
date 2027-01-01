@@ -20,6 +20,9 @@ import java.time.ZonedDateTime
 object Sleep {
     private val mutex = Mutex()
 
+    /** The bedtime or wake-up switches are running right now. */
+    val busy get() = mutex.isLocked
+
     fun inWindow(s: Settings, t: LocalTime = LocalTime.now()): Boolean {
         if (!s.enabled || !s.sleepEnabled) return false
         val m = t.hour * 60 + t.minute
@@ -71,9 +74,12 @@ object Sleep {
             Store.setSleep()
             // If AutoSwitch itself was turned off, just stop sleeping without switching anything.
             if (s.enabled) {
+                // The watcher starts first, because it keeps Android from stopping the app halfway.
+                if (s.needsWatcher) Engine.startWatcher(ctx)
                 val r = Actions.run(ctx, s.effectiveWakeActions)
                 Engine.remember(Missed.WAKE, r)
                 Engine.report(ctx, s, "Sleep time ended", r, Notifications.ID_SLEEP)
+                Store.setPresence(Presence.UNKNOWN, Engine.AFTER_SLEEP) // now the watcher works out where you are
                 woke = true
             }
         }
