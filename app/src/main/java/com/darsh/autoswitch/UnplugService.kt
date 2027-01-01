@@ -44,11 +44,25 @@ class UnplugService : Service() {
         }
 
         /** Battery Saver was switched some other way since, or AutoSwitch was turned off. */
-        fun cancel(ctx: Context) {
+        fun cancel() {
             if (!Store.saverWaiting) return
             Store.saverWaiting = false
-            ctx.stopService(Intent(ctx, UnplugService::class.java))
+            instance?.stopIfDone()
         }
+
+        @Volatile private var instance: UnplugService? = null
+    }
+
+    @Volatile private var lastStart = 0
+
+    /** A start that's still on its way sees for itself that it isn't needed. Stopping that one too makes Android crash the app. */
+    private fun stopIfDone() {
+        if (!Store.saverWaiting) stopSelf(lastStart)
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -62,6 +76,7 @@ class UnplugService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStart = startId
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
         ServiceCompat.startForeground(
@@ -69,7 +84,7 @@ class UnplugService : Service() {
             Notifications.watcher(this, "Battery saver turns on when you unplug.", title = "Waiting for the charger"), type,
         )
         if (!Store.saverWaiting) {
-            stopSelf()
+            stopIfDone()
             return START_NOT_STICKY
         }
         if (!registered) {
@@ -94,12 +109,13 @@ class UnplugService : Service() {
                 Engine.onUnplugged(applicationContext)
             } finally {
                 wl.release()
-                if (!Store.saverWaiting) stopSelf()
+                stopIfDone()
             }
         }
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         if (registered) runCatching { unregisterReceiver(unplugged) }
         registered = false
         scope.cancel()

@@ -20,7 +20,7 @@ object Actions {
         if (todo.isEmpty()) return emptyList()
 
         val saver = actions[Toggle.BATTERY_SAVER]
-        if (saver != null && saver != Mode.SKIP) UnplugService.cancel(ctx)
+        if (saver != null && saver != Mode.SKIP) UnplugService.cancel()
 
         if (Shell.ready() == null) {
             val why = when {

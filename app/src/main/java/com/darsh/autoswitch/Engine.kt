@@ -180,7 +180,7 @@ object Engine {
         val s = Store.settings.value
         if (!s.enabled) {
             Store.setMissed(emptySet())
-            UnplugService.cancel(ctx)
+            UnplugService.cancel()
         } else if (Store.saverWaiting) {
             UnplugService.start(ctx) // e.g. after a restart
         }
@@ -205,7 +205,7 @@ object Engine {
             startWatcher(ctx, grace)
             WatcherService.instance?.poke(force = true, graceMs = if (woke) grace else 0L)
         } else {
-            stopWatcher(ctx)
+            stopWatcher()
         }
         if (woke) resumeAfterSleep(ctx, s)
     }
@@ -214,7 +214,7 @@ object Engine {
     private suspend fun unregister(ctx: Context) {
         Geo.remove(ctx)
         Store.setWifiOffAtHome(false)
-        stopWatcher(ctx)
+        stopWatcher()
     }
 
     /** The app is open and it isn't known yet whether you're home: look right away. */
@@ -284,7 +284,7 @@ object Engine {
         }
     }
 
-    fun stopWatcher(ctx: Context) {
-        ctx.stopService(Intent(ctx, WatcherService::class.java))
+    fun stopWatcher() {
+        WatcherService.instance?.stopIfNotNeeded()
     }
 }

@@ -112,10 +112,24 @@ class WatcherService : Service() {
         stopWatchingAdb = WirelessAdb.watchWirelessDebugging(this)
     }
 
+    private val needed get() = Store.settings.value.needsWatcher && !Store.sleepActive.value
+    private var lastStart = 0
+
+    /**
+     * Only ends the starts that have arrived here. Stopping one that's still on its way makes Android crash
+     * the app, and that one sees for itself in [onStartCommand] whether it's needed.
+     */
+    private fun stopNow() {
+        if (stopSelfResult(lastStart) && instance === this) instance = null
+    }
+
+    fun stopIfNotNeeded() = main.post { if (!needed) stopNow() }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStart = startId
         goForeground("Starting…")
-        if (!Store.settings.value.needsWatcher || Store.sleepActive.value) {
-            stopSelf()
+        if (!needed) {
+            stopNow()
             return START_NOT_STICKY
         }
         val grace = intent?.getLongExtra(EXTRA_GRACE, DEFAULT_GRACE_MS) ?: DEFAULT_GRACE_MS
@@ -135,6 +149,10 @@ class WatcherService : Service() {
 
     /** Look again (settings changed, a receiver fired). [force] re-applies the place watch too. [graceMs]: give Wi-Fi time to connect. */
     fun poke(force: Boolean = false, graceMs: Long = 0L) = main.post {
+        if (instance !== this) { // was just stopped
+            if (needed) Engine.startWatcher(applicationContext, graceMs.coerceAtLeast(DEFAULT_GRACE_MS))
+            return@post
+        }
         if (force) placeWatched = null
         if (graceMs > 0) graceUntil = maxOf(graceUntil, SystemClock.elapsedRealtime() + graceMs)
         scheduleEvaluate()
@@ -268,8 +286,8 @@ class WatcherService : Service() {
             main.postDelayed(evaluateRunnable, 1_000)
             return
         }
-        if (!s.needsWatcher || Store.sleepActive.value) {
-            stopSelf()
+        if (!needed) {
+            stopNow()
             return
         }
         val presence = Store.state.value.presence
@@ -480,7 +498,7 @@ class WatcherService : Service() {
     }
 
     override fun onDestroy() {
-        instance = null
+        if (instance === this) instance = null
         stopWatchingAdb()
         main.removeCallbacks(evaluateRunnable)
         callback?.let { runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } }

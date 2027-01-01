@@ -22,10 +22,12 @@ class HelperSetupService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private var jobs = 0
     private var keepNotification = false
+    private var lastStart = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStart = startId
         val code = intent?.getStringExtra(EXTRA_CODE)
         val n = WirelessAdb.progress(this, if (code != null) "Pairing…" else "Starting the helper…")
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -49,11 +51,14 @@ class HelperSetupService : Service() {
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         // Pairing ends with "ready" or "try again" (with the code box): show that one, now on its own.
         if (keepNotification) WirelessAdb.postHeld(this) else WirelessAdb.dropHeld()
-        stopSelf()
+        stopSelf(lastStart) // not one that's still on its way: that makes Android crash the app
     }
 
     /** Android 14+ gives a short service about 3 minutes. Pairing and starting take far less. */
-    override fun onTimeout(startId: Int) = finish()
+    override fun onTimeout(startId: Int) {
+        finish()
+        stopSelf()
+    }
 
     override fun onDestroy() {
         WirelessAdb.inService = false
