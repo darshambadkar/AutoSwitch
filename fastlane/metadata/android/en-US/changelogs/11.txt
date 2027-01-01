@@ -1,2 +1,4 @@
 Sleep time no longer starts while you're out. It waits until you're back on your Wi-Fi, or at your place for a minute, and your away switches stay as they are until then.
 If you don't come home that night, sleep time is skipped.
+Fixed: with AutoSwitch open at bedtime, some bedtime switches could be left out.
+Fixed: in the morning, your home or away switches could run minutes late.
