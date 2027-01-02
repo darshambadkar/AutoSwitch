@@ -199,7 +199,7 @@ object Engine {
         if (s.needsWatcher) {
             val grace = when {
                 bootGraceMs > 0 -> bootGraceMs
-                woke && s.effectiveWakeActions[Toggle.WIFI] == Mode.ON -> AFTER_SLEEP_GRACE_MS
+                woke -> graceAfterSleep(s)
                 else -> WatcherService.DEFAULT_GRACE_MS
             }
             startWatcher(ctx, grace)
@@ -251,6 +251,9 @@ object Engine {
 
     /** How long Wi-Fi gets to reconnect when sleep time ends and switches it back on. */
     private const val AFTER_SLEEP_GRACE_MS = 20_000L
+
+    fun graceAfterSleep(s: Settings) =
+        if (s.effectiveWakeActions[Toggle.WIFI] == Mode.ON) AFTER_SLEEP_GRACE_MS else WatcherService.DEFAULT_GRACE_MS
 
     /** [arrived]: you just got to your place. */
     fun startWatcher(ctx: Context, graceMs: Long = WatcherService.DEFAULT_GRACE_MS, arrived: Boolean = false) {

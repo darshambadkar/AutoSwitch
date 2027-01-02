@@ -73,7 +73,12 @@ class WatcherService : Service() {
     private var wifiStateRegistered = false
     private var leaveJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var graceUntil = 0L
+    @Volatile private var graceUntil = 0L
+
+    /** Gives Wi-Fi [ms] to connect before not being on it can mean that you're out. */
+    fun giveTime(ms: Long) {
+        graceUntil = maxOf(graceUntil, SystemClock.elapsedRealtime() + ms)
+    }
     private var lastTrusted: String? = null
 
     /** Wi-Fi is on, but not connected to one of your networks. */
@@ -94,7 +99,7 @@ class WatcherService : Service() {
             val on = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, 0) == WifiManager.WIFI_STATE_ENABLED
             // You switched Wi-Fi on at home: give it time to connect before that can count as leaving.
             if (on && !isInitialStickyBroadcast && Store.state.value.presence == Presence.HOME) {
-                graceUntil = maxOf(graceUntil, SystemClock.elapsedRealtime() + WIFI_ON_GRACE_MS)
+                giveTime(WIFI_ON_GRACE_MS)
                 holdWakeLock(WIFI_ON_GRACE_MS + 5_000L)
             }
             scheduleEvaluate()
@@ -133,7 +138,7 @@ class WatcherService : Service() {
             return START_NOT_STICKY
         }
         val grace = intent?.getLongExtra(EXTRA_GRACE, DEFAULT_GRACE_MS) ?: DEFAULT_GRACE_MS
-        graceUntil = maxOf(graceUntil, SystemClock.elapsedRealtime() + grace)
+        giveTime(grace)
         if (callback == null) registerCallback()
         if (!wifiStateRegistered) {
             ContextCompat.registerReceiver(
@@ -154,7 +159,7 @@ class WatcherService : Service() {
             return@post
         }
         if (force) placeWatched = null
-        if (graceMs > 0) graceUntil = maxOf(graceUntil, SystemClock.elapsedRealtime() + graceMs)
+        if (graceMs > 0) giveTime(graceMs)
         scheduleEvaluate()
     }
 
@@ -305,7 +310,9 @@ class WatcherService : Service() {
 
         // Sleep time is over and you're not home: the away switches are still to do.
         if (presence == Presence.UNKNOWN && Store.state.value.detail == Engine.AFTER_SLEEP && (!wifiOn || offYourWifi)) {
-            homeWork { Engine.onLeave(this, Engine.AFTER_SLEEP) }
+            // It looks again every second while the wake-up switches run, so the time Wi-Fi gets may not be over yet.
+            if (SystemClock.elapsedRealtime() < graceUntil) scheduleEvaluate()
+            else homeWork { Engine.onLeave(this, Engine.AFTER_SLEEP) }
             return
         }
 

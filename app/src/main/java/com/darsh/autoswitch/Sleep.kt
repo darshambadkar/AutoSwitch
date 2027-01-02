@@ -79,6 +79,7 @@ object Sleep {
                 val r = Actions.run(ctx, s.effectiveWakeActions)
                 Engine.remember(Missed.WAKE, r)
                 Engine.report(ctx, s, "Sleep time ended", r, Notifications.ID_SLEEP)
+                WatcherService.instance?.giveTime(Engine.graceAfterSleep(s))
                 Store.setPresence(Presence.UNKNOWN, Engine.AFTER_SLEEP) // now the watcher works out where you are
                 woke = true
             }
