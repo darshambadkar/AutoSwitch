@@ -148,6 +148,7 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private const val SHIZUKU_DOWNLOAD = "https://shizuku.rikka.app/download/"
 
@@ -960,15 +961,17 @@ private fun TriggersCard(
             var index by remember(settings.leaveDelaySec) {
                 mutableFloatStateOf(DELAYS.indices.minBy { kotlin.math.abs(DELAYS[it] - settings.leaveDelaySec) }.toFloat())
             }
+            // Rounded, because the slider can stop a hair below its steps (6.9999995 for 7) on some screen widths.
+            val seconds = DELAYS[index.roundToInt()]
             Column(Modifier.padding(start = 56.dp, end = 24.dp)) {
                 Text(
-                    "Wait ${formatDelay(DELAYS[index.toInt()])} before switching",
+                    "Wait ${formatDelay(seconds)} before switching",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Slider(
                     value = index,
                     onValueChange = { index = it },
-                    onValueChangeFinished = { onDelay(DELAYS[index.toInt()]) },
+                    onValueChangeFinished = { onDelay(DELAYS[index.roundToInt()]) },
                     valueRange = 0f..(DELAYS.size - 1).toFloat(),
                     steps = DELAYS.size - 2,
                 )
@@ -1034,11 +1037,11 @@ private fun TriggersCard(
                     }
                 }
                 Spacer(Modifier.size(8.dp))
-                Text("Circle size: ${formatDistance(radius.toInt())}", style = MaterialTheme.typography.bodyMedium)
+                Text("Circle size: ${formatDistance(radiusSteps(radius))}", style = MaterialTheme.typography.bodyMedium)
                 Slider(
                     value = radius,
                     onValueChange = { radius = it },
-                    onValueChangeFinished = { onRadius((radius / 50).toInt() * 50) },
+                    onValueChangeFinished = { onRadius(radiusSteps(radius)) },
                     valueRange = 100f..2000f,
                 )
                 Text(
@@ -1112,6 +1115,9 @@ private fun PlaceDialog(lat: Double?, lng: Double?, onDismiss: () -> Unit, onSav
 }
 
 private val DELAYS = listOf(5, 10, 20, 30, 45, 60, 90, 120, 180, 300)
+
+/** The circle size in steps of 50 m. */
+private fun radiusSteps(meters: Float) = (meters / 50).roundToInt() * 50
 
 // ---------------------------------------------------------------- sleep time
 
