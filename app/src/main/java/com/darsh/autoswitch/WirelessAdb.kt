@@ -386,11 +386,13 @@ object WirelessAdb {
         val p = prefs(ctx)
         // Once the search has let us down, knock first: that takes a few seconds instead of up to 30.
         val knockFirst = p.getBoolean("knock", false)
-        if (knockFirst) knock()?.let { return it }
+        if (knockFirst && wirelessOn(ctx)) knock()?.let { return it }
         search(ctx, AdbMdns.SERVICE_TYPE_TLS_CONNECT, ms)?.let {
             if (knockFirst) p.edit().remove("knock").apply()
             return it
         }
+        // Android keeps it off while it asks you to allow this network, so nothing answers yet. Your answer starts this again.
+        if (!wirelessOn(ctx)) return null
         return knock()?.also { p.edit().putBoolean("knock", true).apply() }
     }
 
